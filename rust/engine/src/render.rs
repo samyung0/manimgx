@@ -1347,7 +1347,8 @@ impl Gpu {
         })
     }
 
-    fn image_group(&self, width: u32, height: u32, rgba: &[u8]) -> wgpu::BindGroup {
+    /// An image's texture, and its group as the passes bind it.
+    fn image_group(&self, width: u32, height: u32, rgba: &[u8]) -> (wgpu::Texture, wgpu::BindGroup) {
         let premultiplied: Vec<u8> = rgba
             .chunks_exact(4)
             .flat_map(|p| {
@@ -1371,14 +1372,15 @@ impl Gpu {
             &premultiplied,
         );
         let view = texture.create_view(&Default::default());
-        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("image"),
             layout: &self.image_layout,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
             ],
-        })
+        });
+        (texture, group)
     }
 }
 
@@ -1729,6 +1731,9 @@ pub(crate) struct Player {
     opaque_images: Keyed<()>, // images with no pixel less than opaque
     environments: HashMap<u32, environment::Environment>, // by the id its views' lights give it (`add_environment`)
     image_groups: Keyed<wgpu::BindGroup>,
+    // the uploaded images' textures (destroyed when evicted or replaced: a browser frees GPU memory
+    // only when told to, or when its collector gets round to it)
+    image_textures: Keyed<wgpu::Texture>,
     canvases: Keyed<Canvas>,
     rasters: Option<Canvas>, // the raster atlas (see `vector`)
     buffers: Option<Buffers>,
@@ -1760,12 +1765,14 @@ fn store_limit(limits: &wgpu::Limits, array: usize) -> u64 {
     if array == 2 { limits.max_buffer_size } else { limits.max_storage_buffer_binding_size.min(limits.max_buffer_size) }
 }
 
-/// Geometric growth may use spare space, but a binding can never expose more than its limit.
+/// Geometric growth (by half: a store's array moves to its new buffer on the GPU, so growing more
+/// often costs little) may use spare space, but a binding can never expose more than its limit.
 fn buffer_room(needed: u64, stride: u64, minimum: u64, limit: u64, name: &str) -> Result<u64, String> {
     if needed > limit / stride {
         return Err(format!("resident {name} requires {} bytes; the GPU's buffer limit is {limit} bytes", needed.saturating_mul(stride)));
     }
-    Ok(needed.max(minimum).next_power_of_two().min(limit / stride))
+    let room = needed.max(minimum);
+    Ok(room.saturating_add(room / 2).next_multiple_of(4).min(limit / stride))
 }
 
 /// Draw object `k`'s `range` with `pipeline` (set only when it changes).
@@ -1803,9 +1810,13 @@ impl Player {
         let device = &gpu.device;
         let limits = device.limits();
         for (key, (w, h, rgba)) in self.images.drain() {
-            self.image_groups.insert(key, gpu.image_group(w, h, &rgba));
+            let (texture, group) = gpu.image_group(w, h, &rgba);
+            self.image_groups.insert(key, group);
+            if let Some(old) = self.image_textures.insert(key, texture) {
+                old.destroy();
+            }
         }
-        self.image_groups.entry(0).or_insert_with(|| gpu.image_group(1, 1, &[255, 255, 255, 255]));
+        self.image_groups.entry(0).or_insert_with(|| gpu.image_group(1, 1, &[255, 255, 255, 255]).1);
         let rooms = self.store.rooms(&limits)?;
         let capacity = buffer_room(count as u64, size_of::<Instance>() as u64, 1024, store_limit(&limits, 0), "instances")? as usize;
         let room = buffer_room(sprites as u64, size_of::<[u32; 2]>() as u64, 1024, store_limit(&limits, 0), "sprites")? as usize;
@@ -1816,7 +1827,7 @@ impl Player {
         let arrays = s.arrays();
         // (the passes read them as storage buffers; the indices are an index buffer too)
         let storage = wgpu::BufferUsages::STORAGE;
-        let buffer = |size: u64| device.create_buffer(&wgpu::BufferDescriptor { label: Some("store"), size, usage: storage | wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let buffer = |size: u64| device.create_buffer(&wgpu::BufferDescriptor { label: Some("store"), size, usage: storage | wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
         let instances = |capacity: usize| device.create_buffer(&wgpu::BufferDescriptor { label: Some("instances"), size: (capacity * size_of::<Instance>()) as u64, usage: storage | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let view_buffer = |slots: usize| device.create_buffer(&wgpu::BufferDescriptor { label: Some("views"), size: (slots * VIEW_STRIDE) as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let sprite_buffer = |room: usize| device.create_buffer(&wgpu::BufferDescriptor { label: Some("sprites"), size: (room * size_of::<[u32; 2]>()) as u64, usage: storage | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
@@ -1839,8 +1850,14 @@ impl Player {
         for (k, bytes) in arrays.iter().enumerate() {
             if bytes.len() as u64 > buffers.sizes[k] {
                 buffers.sizes[k] = rooms[k];
-                buffers.statics[k] = buffer(buffers.sizes[k]);
-                buffers.sent[k] = 0;
+                let old = std::mem::replace(&mut buffers.statics[k], buffer(buffers.sizes[k]));
+                // what it was sent moves with it on the GPU (after this frame's writes to it); only the rest is sent
+                if buffers.sent[k] > 0 {
+                    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("store growth") });
+                    encoder.copy_buffer_to_buffer(&old, 0, &buffers.statics[k], 0, Some(buffers.sent[k] as u64));
+                    gpu.queue.submit(Some(encoder.finish()));
+                }
+                old.destroy();
                 rebind = true;
             }
             if buffers.sent[k] < bytes.len() {
@@ -1848,19 +1865,20 @@ impl Player {
                 buffers.sent[k] = bytes.len();
             }
         }
+        // (each frame writes these afresh: the outgrown are destroyed, not copied)
         if buffers.capacity < count {
             buffers.capacity = capacity;
-            buffers.instances = instances(buffers.capacity);
+            std::mem::replace(&mut buffers.instances, instances(buffers.capacity)).destroy();
             rebind = true;
         }
         if buffers.slots < views {
             buffers.slots = slots;
-            buffers.views = view_buffer(buffers.slots);
+            std::mem::replace(&mut buffers.views, view_buffer(buffers.slots)).destroy();
             rebind = true;
         }
         if buffers.room < sprites {
             buffers.room = room;
-            buffers.sprites = sprite_buffer(buffers.room);
+            std::mem::replace(&mut buffers.sprites, sprite_buffer(buffers.room)).destroy();
             rebind = true;
         }
         if rebind {
@@ -2520,7 +2538,11 @@ impl Player {
         let nodes = buffer("nodes", self.list_capacity * NODE_BYTES, wgpu::BufferUsages::empty());
         let appended = buffer("appended", 16, wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC);
         let generation = self.lists.as_ref().map_or(0, |l| l.generation + 1);
-        self.lists = Some(Lists { heads, nodes, appended, pixels, capacity: self.list_capacity, generation });
+        if let Some(old) = self.lists.replace(Lists { heads, nodes, appended, pixels, capacity: self.list_capacity, generation }) {
+            for buffer in [old.heads, old.nodes, old.appended] {
+                buffer.destroy();
+            }
+        }
     }
 
     /// A frame's lists held `appended` nodes: whether they overflowed (then they are given room
@@ -2609,6 +2631,7 @@ impl Player {
             opaque_images: Keyed::default(),
             environments: HashMap::new(),
             image_groups: Keyed::default(),
+            image_textures: Keyed::default(),
             canvases: Keyed::default(),
             rasters: None,
             buffers: None,
@@ -2677,6 +2700,9 @@ impl Player {
                 self.images.remove(key);
                 self.opaque_images.remove(key);
                 self.image_groups.remove(key);
+                if let Some(texture) = self.image_textures.remove(key) {
+                    texture.destroy();
+                }
             }
         }
     }
@@ -2694,15 +2720,17 @@ impl Player {
     }
 
     #[cfg(feature = "player")]
-    /// Whether it holds `key`: a shape, brush or texture.
+    /// Whether it holds `key`: a shape, brush or texture (waiting to be uploaded, or uploaded).
     pub(crate) fn has(&self, key: u64) -> bool {
-        self.store.shapes.contains_key(&key) || self.store.brushes.contains_key(&key) || self.images.contains_key(&key)
+        self.store.shapes.contains_key(&key) || self.store.brushes.contains_key(&key) || self.images.contains_key(&key) || self.image_textures.contains_key(&key)
     }
 
     #[cfg(feature = "player")]
-    /// The bytes it holds alive: its arrays' (the GPU's copy mirrors them) and its textures'.
+    /// The bytes it holds alive: its arrays' (the GPU's copy mirrors them) and its textures', waiting
+    /// or uploaded.
     pub(crate) fn held(&self) -> usize {
-        self.store.bytes() - self.store.dead + self.images.values().map(|(_, _, rgba)| rgba.len()).sum::<usize>()
+        let uploaded: usize = self.image_textures.values().map(|t| 4 * t.width() as usize * t.height() as usize).sum();
+        self.store.bytes() - self.store.dead + self.images.values().map(|(_, _, rgba)| rgba.len()).sum::<usize>() + uploaded
     }
 
     /// A brush of several rows (RGBA): gradient stops, or one color per point or vertex.
@@ -2949,5 +2977,48 @@ mod buffer_contract {
             }
             assert_eq!(image(&mut projected, gpu, &limits, 1), image(&mut reference, gpu, &gpu.device.limits(), 1));
         }).unwrap();
+    }
+
+    /// A store's array that outgrows its buffer moves to the new one on the GPU: what was sent
+    /// before is there, with what was added since.
+    #[test]
+    fn a_grown_store_buffer_keeps_what_it_was_sent() {
+        with_gpu(|gpu| {
+            let mut p = Player::new(8, 8, 1);
+            p.store.add_points(1, &[[1.0, 2.0, 3.0, 0.0]; 40]);
+            p.prepare(gpu, 0, 1, 0).unwrap();
+            p.store.add_points(2, &[[4.0, 5.0, 6.0, 0.0]; 200]);
+            p.prepare(gpu, 0, 1, 0).unwrap();
+            let expected: Vec<u8> = bytemuck::cast_slice(&p.store.vertices).to_vec();
+            let b = p.buffers.as_ref().unwrap();
+            assert!(b.sizes[0] >= expected.len() as u64 && b.sizes[0] < 2 * expected.len() as u64);
+            let read = gpu.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: expected.len() as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            encoder.copy_buffer_to_buffer(&b.statics[0], 0, &read, 0, Some(expected.len() as u64));
+            gpu.queue.submit(Some(encoder.finish()));
+            read.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
+            gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            assert_eq!(read.slice(..).get_mapped_range().unwrap().to_vec(), expected);
+        })
+        .unwrap();
+    }
+
+    /// An image on the GPU is still held (it is not made again when drawn again, and the budget
+    /// counts it) until it is evicted.
+    #[cfg(feature = "player")]
+    #[test]
+    fn uploaded_images_are_held_until_evicted() {
+        with_gpu(|gpu| {
+            let mut p = Player::new(8, 8, 1);
+            p.add_texture(5, 2, 2, &[255; 16]).unwrap();
+            p.prepare(gpu, 0, 1, 0).unwrap();
+            assert!(p.images.is_empty());
+            assert!(p.has(5));
+            assert_eq!(p.held(), 16);
+            p.evict(&[5]);
+            assert!(!p.has(5));
+            assert_eq!(p.held(), 0);
+        })
+        .unwrap();
     }
 }
