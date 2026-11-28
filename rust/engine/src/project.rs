@@ -8,8 +8,9 @@
 //! scene failed replaces it only if it got there.
 //!
 //! A viewer may hold the director's interactive objects (`OWNERS`, see `take`): find one under the
-//! pointer (`pick`), outline it (`bounds`) and pose it (`pose`: moved, turned, scaled), drawn so
-//! until the poses are let go (`reset`).
+//! pointer (`pick`), outline it (`bounds`) and pose it (`pose`: moved, turned, scaled; `spin`: in
+//! 3D), drawn so until the poses are let go (`reset`). A viewer may also take a 3D view's camera
+//! round its focus and closer (`orbit`), every frame seen so until it is let go (`orbit(None)`).
 //!
 //! It is the player's (see `player`): in a window and on a page's canvas alike.
 
@@ -17,7 +18,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::pack::{self, Kind};
-use crate::render::{Camera, Frame, Gpu, Mat34, Player, Record};
+use crate::render::{Camera, Frame, Gpu, Mat34, Player, Record, after, orbited, turned};
 use crate::take::{self, Fields};
 
 /// Bytes of shapes, brushes and textures a take's player holds: past it, what was drawn longest
@@ -332,6 +333,8 @@ pub(crate) struct Projector {
     count: Count,
     poses: HashMap<u32, Mat34>,      // the viewer's, by object: placements of the world
     held: Option<(Frame, Owners)>,   // the frame last drawn, unposed, if it has interactive objects
+    turn: Option<[f32; 3]>,          // the viewer's on a 3D view's camera: yaw, pitch, zoom
+    pub(crate) three_d: bool,        // the frame last drawn is a 3D view's
 }
 
 impl Projector {
@@ -467,7 +470,12 @@ impl Projector {
         }
         let views = t.views(at)?;
         let owners = t.shots[at].owners.clone();
-        let views = hold(&mut self.held, &self.poses, resized(&views, t.size, size), owners);
+        let mut views = resized(&views, t.size, size);
+        if let Some([yaw, pitch, zoom]) = self.turn {
+            orbited(&mut views.to_mut().last_mut().expect("a shot's frame").view, yaw, pitch, zoom);
+        }
+        self.three_d = views.last().is_some_and(|f| f.view.get(39).is_some_and(|&x| x > 0.5));
+        let views = hold(&mut self.held, &self.poses, views, owners);
         let (mut encoder, _, composited) = t.player.encode(gpu, &views)?;
         self.drawn = Some((t.number, at, size));
         // the count is read for one frame at a time: the next is checked once it is in
@@ -595,6 +603,43 @@ impl Projector {
         self.poses.insert(id, t);
         self.drawn = None;
         true
+    }
+
+    /// Turn object `id` in 3D about its centre as a trackball turns: by a drag of `by` pixels of
+    /// the frame last drawn (rows down), on top of its pose. A drag across it turns it about two
+    /// radians. Whether it is in that frame.
+    pub(crate) fn spin(&mut self, id: u32, by: [f32; 2]) -> bool {
+        let Some(b) = self.bounds(id) else { return false };
+        let Some((frame, owners)) = self.held.as_ref() else { return false };
+        let Some(player) = self.shown.as_ref().map(|t| &t.player) else { return false };
+        let records: Vec<Record> = runs(owners, frame.records.len()).filter(|&(_, o)| o == id).map(|(k, _)| frame.records[k]).collect();
+        let Some([lo, hi]) = player.store.world_bounds(&records) else { return false };
+        let now = self.poses.get(&id).copied().unwrap_or([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]]);
+        let c = [0, 1, 2].map(|i| (lo[i] + hi[i]) / 2.0);
+        let centre = now.map(|r| r[0] * c[0] + r[1] * c[1] + r[2] * c[2] + r[3]);
+        // a drag right turns its front right (about the screen's up), a drag down turns it down
+        let [right, up, _] = Camera::new(&frame.view).axes();
+        let axis = [0, 1, 2].map(|i| up[i] * by[0] + right[i] * by[1]);
+        let length = axis.iter().map(|x| x * x).sum::<f32>().sqrt();
+        if length < 1e-6 {
+            return true;
+        }
+        let radius = ((b[2] - b[0]).max(b[3] - b[1]) / 2.0).max(40.0);
+        let angle = by[0].hypot(by[1]) / radius;
+        self.poses.insert(id, after(&turned(centre, axis.map(|x| x / length), angle), &now));
+        self.drawn = None;
+        true
+    }
+
+    /// Take a 3D view's camera round its focus (`yaw` round the world's up, `pitch` round its own
+    /// right, radians) and `zoom` times closer, on top of the scene's camera, in every frame
+    /// drawn from now; None lets it go.
+    #[cfg_attr(not(feature = "web"), allow(dead_code))] // the page's (`web`)
+    pub(crate) fn orbit(&mut self, turn: Option<[f32; 3]>) {
+        if self.turn != turn {
+            self.turn = turn;
+            self.drawn = None;
+        }
     }
 
     /// Let every pose go.
@@ -774,6 +819,10 @@ mod tests {
         r
     }
 
+    fn t_owners(p: &Projector) -> Owners {
+        p.shown.as_ref().unwrap().shots[0].owners.clone()
+    }
+
     /// OWNERS name the records of the frames after them; the viewer finds an object by its
     /// shapes as they show, outlines it, and poses it: its records, and only its, placed again.
     #[test]
@@ -819,6 +868,13 @@ mod tests {
         // clockwise on the screen (rows down) is clockwise in the world: x goes to -y, doubled
         let m = m1(1);
         assert!([m[0], m[1] - 2.0, m[4] + 2.0, m[5]].iter().all(|d| d.abs() < 1e-5), "{m:?}");
+        // spun in 3D: a drag right turns its front (toward the viewer) to the right
+        p.reset();
+        assert!(p.spin(7, [40.0 * std::f32::consts::FRAC_PI_2, 0.0]));
+        let owners = t_owners(&p);
+        let drawn = hold(&mut p.held, &p.poses, (&views[..]).into(), owners);
+        let m: [f32; 12] = bytemuck::pod_read_unaligned(&bytemuck::bytes_of(&drawn[0].records[1])[64..112]);
+        assert!([m[8] + 1.0, m[2] - 1.0, m[5] - 1.0].iter().all(|d| d.abs() < 1e-5), "x goes to -z, z to x: {m:?}");
         p.reset();
         assert_eq!(p.bounds(7), Some([22.0, 26.0, 42.0, 38.0]));
     }

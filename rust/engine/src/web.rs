@@ -46,6 +46,8 @@ pub async fn init(fonts: Vec<js_sys::Uint8Array>) -> Result<(), JsError> {
 #[wasm_bindgen]
 pub struct Player {
     player: player::Player,
+    turn: [f32; 2], // the viewer's yaw and pitch of a 3D view (`orbit`), and zoom
+    zoomed: f32,
 }
 
 #[wasm_bindgen]
@@ -62,7 +64,7 @@ impl Player {
         })
         .and_then(|s| s)
         .map_err(error)?;
-        Ok(Player { player: player::Player::new(screen, fonts, player::Options { time, playing, mac }) })
+        Ok(Player { player: player::Player::new(screen, fonts, player::Options { time, playing, mac }), turn: [0.0; 2], zoomed: 1.0 })
     }
 
     /// Take in the next bytes of its director's stream.
@@ -239,6 +241,43 @@ impl Player {
     /// line of sight. Whether it is in the frame shown. The page pauses the film first.
     pub fn pose(&mut self, id: u32, dx: f64, dy: f64, angle: f64, scale: f64) -> bool {
         self.player.pose(id, dx, dy, angle, scale)
+    }
+
+    /// Turn object `id` in 3D about its own centre as a trackball does, by a drag of (dx, dy)
+    /// canvas pixels since the last call (a drag right turns its front right, down turns it
+    /// down; across the object, about two radians): on top of its pose, until `reset()`.
+    /// Whether it is in the frame shown.
+    pub fn spin(&mut self, id: u32, dx: f64, dy: f64) -> bool {
+        self.player.spin(id, dx, dy)
+    }
+
+    /// The viewer's turn of a 3D view's camera, on top of the scene's own in every frame drawn
+    /// until `resetView()`: `yaw` radians round the world's up (z), `pitch` round the camera's
+    /// own right, about the scene camera's focus. Each call replaces the last; the zoom stays.
+    pub fn orbit(&mut self, yaw: f64, pitch: f64) {
+        let zoom = self.zoomed;
+        self.turn = [yaw as f32, pitch as f32];
+        self.player.orbit(Some([yaw as f32, pitch as f32, zoom]));
+    }
+
+    /// The viewer's zoom of a 3D view: `factor` times closer than the scene's camera (1: as it
+    /// is). Each call replaces the last; the turn stays.
+    pub fn zoom(&mut self, factor: f64) {
+        self.zoomed = factor as f32;
+        self.player.orbit(Some([self.turn[0], self.turn[1], self.zoomed]));
+    }
+
+    /// Let the viewer's turn and zoom go: the scene's own camera again.
+    #[wasm_bindgen(js_name = resetView)]
+    pub fn reset_view(&mut self) {
+        (self.turn, self.zoomed) = ([0.0; 2], 1.0);
+        self.player.orbit(None);
+    }
+
+    /// Whether the frame shown is a 3D view's (`orbit` and `zoom` turn only those).
+    #[wasm_bindgen(js_name = is3d)]
+    pub fn is_3d(&self) -> bool {
+        self.player.three_d()
     }
 
     /// Let every pose go: the objects drawn as the film has them.

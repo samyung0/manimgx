@@ -121,6 +121,7 @@ struct Section {
 /// An object its viewer may hold: its id (the take's OWNERS name its records by it), its label,
 /// and what may be done to it.
 #[derive(Deserialize, Clone)]
+#[cfg_attr(not(feature = "web"), allow(dead_code))] // read by the page (`web`)
 pub(crate) struct Object {
     pub(crate) id: u32,
     #[serde(default)]
@@ -1042,6 +1043,26 @@ impl Player {
     pub(crate) fn pose(&mut self, id: u32, dx: f64, dy: f64, angle: f64, scale: f64) -> bool {
         self.due = true;
         self.takes.pose(id, [dx as f32, dy as f32], angle as f32, scale as f32)
+    }
+
+    /// Turn object `id` in 3D about its centre by a drag of (dx, dy) pixels, as a trackball.
+    #[cfg(feature = "web")]
+    pub(crate) fn spin(&mut self, id: u32, dx: f64, dy: f64) -> bool {
+        self.due = true;
+        self.takes.spin(id, [dx as f32, dy as f32])
+    }
+
+    /// The viewer's turn and zoom of a 3D view's camera (None: the scene's own).
+    #[cfg(feature = "web")]
+    pub(crate) fn orbit(&mut self, turn: Option<[f32; 3]>) {
+        self.due = true;
+        self.takes.orbit(turn);
+    }
+
+    /// Whether the frame drawn last is a 3D view's.
+    #[cfg(feature = "web")]
+    pub(crate) fn three_d(&self) -> bool {
+        self.takes.three_d
     }
 
     /// Let every pose go.

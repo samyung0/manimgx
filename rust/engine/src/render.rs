@@ -2932,6 +2932,74 @@ impl Camera {
     }
 }
 
+/// A rotation of the world by `angle` radians about `axis` (a unit vector) through `centre`.
+#[cfg(feature = "player")]
+pub(crate) fn turned(centre: [f32; 3], axis: [f32; 3], angle: f32) -> Mat34 {
+    let (s, c) = angle.sin_cos();
+    let [x, y, z] = axis;
+    let r = [
+        [c + x * x * (1.0 - c), x * y * (1.0 - c) - z * s, x * z * (1.0 - c) + y * s],
+        [y * x * (1.0 - c) + z * s, c + y * y * (1.0 - c), y * z * (1.0 - c) - x * s],
+        [z * x * (1.0 - c) - y * s, z * y * (1.0 - c) + x * s, c + z * z * (1.0 - c)],
+    ];
+    std::array::from_fn(|i| [r[i][0], r[i][1], r[i][2], centre[i] - dot(r[i], centre)])
+}
+
+/// Placement `a` after `b`.
+#[cfg(feature = "player")]
+pub(crate) fn after(a: &Mat34, b: &Mat34) -> Mat34 {
+    std::array::from_fn(|r| std::array::from_fn(|c| a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c] + if c == 3 { a[r][3] } else { 0.0 }))
+}
+
+/// A 3D view as its viewer turns and zooms it on top of the scene's camera: the camera taken
+/// `yaw` radians round the world's up (z) and `pitch` radians round its own right, about its
+/// focus (the scene camera's frame center: `focal distance` in front of its eye), and `zoom`
+/// times closer in. Only the camera moves: the world, its lights and what is fixed in the frame
+/// (the overlay) stay. Its projection sees a turned world; where it sees from (`toward`, the
+/// eye) turns with it, as the lights see it go round. A 2D view is left as it is.
+#[cfg(feature = "player")]
+pub(crate) fn orbited(view: &mut [f32], yaw: f32, pitch: f32, zoom: f32) {
+    if view.len() < VIEW_LENGTH || view[39] < 0.5 {
+        return;
+    }
+    let mut p: Mat4 = [0, 1, 2, 3].map(|r| [0, 1, 2, 3].map(|c| view[c * 4 + r]));
+    let norm = |v: [f32; 3]| dot(v, v).sqrt().max(1e-12);
+    let eye = [view[VIEW_LIGHTING], view[VIEW_LIGHTING + 1], view[VIEW_LIGHTING + 2]];
+    let toward = [view[40], view[41], view[42]];
+    // its focus: a perspective's w row is (-toward / f, …), f its focal distance
+    let w = [p[3][0], p[3][1], p[3][2]];
+    let focus = sub(eye, toward.map(|x| x / norm(w)));
+    let right = [p[0][0], p[0][1], p[0][2]].map(|x| x / norm([p[0][0], p[0][1], p[0][2]]));
+    // the world turned the other way: yaw round up, then pitch round the camera's right
+    let world = after(&turned(focus, right, -pitch), &turned(focus, [0.0, 0.0, 1.0], -yaw));
+    let m4: Mat4 = [world[0], world[1], world[2], [0.0, 0.0, 0.0, 1.0]];
+    p = [0, 1, 2, 3].map(|r| [0, 1, 2, 3].map(|c| (0..4).map(|k| p[r][k] * m4[k][c]).sum::<f32>()));
+    for r in 0..2 {
+        p[r] = p[r].map(|x| x * zoom);
+    }
+    for (r, row) in p.iter().enumerate() {
+        for (c, x) in row.iter().enumerate() {
+            view[c * 4 + r] = *x;
+        }
+    }
+    view[34] *= zoom; // pixels per unit, as strokes' widths are
+    // where it sees from, as the world sees it: turned back (the transpose)
+    let back = |v: [f32; 3]| [0, 1, 2].map(|i| world[0][i] * v[0] + world[1][i] * v[1] + world[2][i] * v[2]);
+    view[40..43].copy_from_slice(&back(toward));
+    let e = back(sub(eye, focus));
+    view[VIEW_LIGHTING..VIEW_LIGHTING + 3].copy_from_slice(&[focus[0] + e[0], focus[1] + e[1], focus[2] + e[2]]);
+}
+
+#[cfg(feature = "player")]
+impl Camera {
+    /// Its right and up on the screen, and toward its viewer, as world directions.
+    pub(crate) fn axes(&self) -> [[f32; 3]; 3] {
+        let unit = |v: [f32; 3]| v.map(|x| x / dot(v, v).sqrt().max(1e-12));
+        let row = |r: usize| unit([self.projection[r][0], self.projection[r][1], self.projection[r][2]]);
+        [row(0), row(1), unit(self.toward)]
+    }
+}
+
 /// The lists' count, as read back after a frame's pixels.
 pub(crate) const COUNT_BYTES: u64 = 4;
 
@@ -3142,5 +3210,65 @@ mod buffer_contract {
             assert_eq!(p.held(), 0);
         })
         .unwrap();
+    }
+}
+
+#[cfg(all(test, feature = "player"))]
+mod orbit_contract {
+    use super::*;
+
+    /// A 3D view as ManimGX's feeder writes one (`feed.view`): a camera tilted 60° from above,
+    /// its focus at (1, 2, 0), 10 units away.
+    fn view() -> Vec<f32> {
+        let (s, c) = 60f32.to_radians().sin_cos();
+        let r = [[1.0, 0.0, 0.0], [0.0, c, s], [0.0, -s, c]];
+        let (center, f, hw, hh) = ([1.0f32, 2.0, 0.0], 10.0f32, 7.1f32, 4.0f32);
+        let rc = r.map(|row| dot(row, center));
+        let p: Mat4 = [
+            [r[0][0] / hw, r[0][1] / hw, r[0][2] / hw, -rc[0] / hw],
+            [r[1][0] / hh, r[1][1] / hh, r[1][2] / hh, -rc[1] / hh],
+            [0.0, 0.0, 0.0, 0.05 / f],
+            [-r[2][0] / f, -r[2][1] / f, -r[2][2] / f, (f + rc[2]) / f],
+        ];
+        let mut v = vec![0.0; VIEW_LENGTH];
+        for (row, values) in p.iter().enumerate() {
+            for (col, x) in values.iter().enumerate() {
+                v[col * 4 + row] = *x;
+            }
+        }
+        (v[16], v[21], v[31]) = (1.0 / hw, 1.0 / hh, 1.0); // the overlay
+        v[32..36].copy_from_slice(&[1280.0, 720.0, 90.0, 1.0]);
+        v[39] = 1.0;
+        v[40..43].copy_from_slice(&r[2]);
+        v[VIEW_LIGHTING..VIEW_LIGHTING + 4].copy_from_slice(&[center[0] + f * r[2][0], center[1] + f * r[2][1], center[2] + f * r[2][2], 1.0]);
+        v
+    }
+
+    fn ndc(v: &[f32], x: [f32; 3]) -> [f32; 2] {
+        let q = project(&Camera::new(v).projection, x);
+        [q[0] / q[3], q[1] / q[3]]
+    }
+
+    /// The camera goes round its focus, which stays in the middle of the picture, ten units
+    /// away; it sees from where it went; the overlay stays; a zoom spreads the picture about its
+    /// middle.
+    #[test]
+    fn an_orbit_turns_the_camera_about_its_focus() {
+        let before = view();
+        let mut same = before.clone();
+        orbited(&mut same, 0.0, 0.0, 1.0);
+        assert!(same.iter().zip(&before).all(|(a, b)| (a - b).abs() < 1e-6));
+        let mut v = before.clone();
+        orbited(&mut v, 0.7, 0.3, 1.0);
+        let focus = [1.0, 2.0, 0.0];
+        assert!(ndc(&v, focus).iter().all(|x| x.abs() < 1e-5));
+        let (toward, eye) = ([v[40], v[41], v[42]], [v[VIEW_LIGHTING], v[VIEW_LIGHTING + 1], v[VIEW_LIGHTING + 2]]);
+        assert!((dot(toward, toward) - 1.0).abs() < 1e-5 && dot(toward, [before[40], before[41], before[42]]) < 0.99);
+        assert!((0..3).all(|i| (eye[i] - focus[i] - 10.0 * toward[i]).abs() < 1e-4), "{eye:?}");
+        assert_eq!(v[16..32], before[16..32]);
+        let mut zoomed = v.clone();
+        orbited(&mut zoomed, 0.0, 0.0, 2.0);
+        let (a, b) = (ndc(&v, [2.0, 2.5, 0.5]), ndc(&zoomed, [2.0, 2.5, 0.5]));
+        assert!((b[0] - 2.0 * a[0]).abs() < 1e-5 && (b[1] - 2.0 * a[1]).abs() < 1e-5);
     }
 }
