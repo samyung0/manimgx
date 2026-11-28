@@ -561,7 +561,7 @@ impl Projector {
     }
 
     /// Object `id`'s bounds in the frame last drawn, as drawn: [x0, y0, x1, y1], pixels of the
-    /// frame (rows down). Its shapes' boxes as they show, with their strokes' reach.
+    /// frame (rows down): its shapes as they show, with their strokes' reach.
     pub(crate) fn bounds(&self, id: u32) -> Option<[f32; 4]> {
         let (records, camera, player) = self.object(id)?;
         let mut b = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
@@ -575,7 +575,7 @@ impl Projector {
     }
 
     /// The topmost interactive object at (x, y), pixels of the frame last drawn (rows down): the
-    /// last drawn whose shapes' boxes, as they show, hold the point.
+    /// last drawn whose shapes, as they show, hold the point (within their hull).
     pub(crate) fn pick(&self, x: f32, y: f32) -> Option<u32> {
         self.objects().into_iter().rev().find(|&id| {
             self.object(id).is_some_and(|(records, camera, player)| records.iter().any(|r| player.store.outline(&camera, r).is_some_and(|(corners, reach)| within(&corners, reach, [x, y]))))

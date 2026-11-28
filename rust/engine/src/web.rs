@@ -220,8 +220,9 @@ impl Player {
     }
 
     /// The topmost interactive object at (x, y), pixels from the canvas's top left: its id, or
-    /// none. Its shapes' boxes as they show (a box, not the ink: a click near a thin diagonal
-    /// stroke's box may take it).
+    /// none. Each of its shapes as the convex hull of its control points or vertices as they
+    /// show, grown by its stroke (a box, for a shape of thousands): a click in a notch of a
+    /// concave shape, or just off a curve inside its control polygon, takes it too.
     pub fn pick(&self, x: f64, y: f64) -> Option<u32> {
         self.player.pick(x, y)
     }

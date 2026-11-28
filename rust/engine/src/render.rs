@@ -2842,29 +2842,39 @@ impl Store {
         records.iter().try_fold(None, |b, r| self.world_box(r).ok().map(|w| Some(union(b, w)))).flatten()
     }
 
-    /// Where a record shows on a view, for a viewer's pointer: its shape's box, its eight corners
-    /// in pixels (rows from the top; a morph's, its terms' boxes added in the world), and how far
-    /// its stroke or points reach past them, pixels. None: it can't be placed (behind the camera,
-    /// a shape it doesn't hold).
-    pub(crate) fn outline(&self, camera: &Camera, r: &Record) -> Option<([[f32; 2]; 8], f32)> {
+    /// Where a record shows on a view, for a viewer's pointer: its shape's control points or
+    /// vertices in pixels (rows from the top; their hull holds what it draws), or its box's
+    /// corners for a shape of many (or a morph's: its terms' boxes added in the world), and how
+    /// far its stroke or points reach past them, pixels. None: it can't be placed (behind the
+    /// camera, a shape it doesn't hold).
+    pub(crate) fn outline(&self, camera: &Camera, r: &Record) -> Option<(Vec<[f32; 2]>, f32)> {
+        const MANY: usize = 4096;
         let eye = camera.eye(r);
-        let (m, [lo, hi]) = if r.key2 == 0 {
+        let box_corners = |[lo, hi]: Box3| (0..8).map(move |k| [0, 1, 2].map(|i| if k >> i & 1 == 0 { lo[i] } else { hi[i] }));
+        let (m, points): (Mat4, Vec<[f32; 3]>) = if r.key2 == 0 {
             let s = self.shapes.get(&r.key1)?;
-            (compose(&eye, &r.m1, true), [s.lo, s.hi])
+            let points: Vec<[f32; 3]> = match s.kind {
+                Kind::Path if 4 * (s.curves.count as usize) <= MANY => {
+                    self.points[4 * s.curves.first as usize..4 * (s.curves.first + s.curves.count) as usize].iter().map(|p| p.map(|x| x as f32)).collect()
+                }
+                Kind::Points | Kind::Mesh if (s.count as usize) <= MANY => self.vertices[s.base as usize..(s.base + s.count) as usize].iter().map(|v| [v[0], v[1], v[2]]).collect(),
+                _ => box_corners([s.lo, s.hi]).collect(),
+            };
+            (compose(&eye, &r.m1, true), points)
         } else {
-            (eye, self.world_box(r).ok()?)
+            (eye, box_corners(self.world_box(r).ok()?).collect())
         };
-        let mut corners = [[0.0; 2]; 8];
-        for (k, corner) in corners.iter_mut().enumerate() {
-            let q = project(&m, [0, 1, 2].map(|i| if k >> i & 1 == 0 { lo[i] } else { hi[i] }));
+        let mut out = Vec::with_capacity(points.len());
+        for p in points {
+            let q = project(&m, p);
             if q[3] <= 1e-6 {
                 return None;
             }
             let px = camera.pixels(q);
-            *corner = [px[0], camera.size[1] - px[1]];
+            out.push([px[0], camera.size[1] - px[1]]);
         }
         let reach = (r.params[2].max(r.params[3]) + r.gradient_a[3]) * camera.unit / 2.0 + 2.0;
-        Some((corners, reach))
+        Some((out, reach))
     }
 }
 
