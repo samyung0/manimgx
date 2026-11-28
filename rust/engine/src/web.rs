@@ -340,10 +340,10 @@ impl Player {
         self.player.reset();
     }
 
-    /// The film's chapters, its slides: `[[start, end, title], …]` (seconds), its sections if it
-    /// has several, else its plays.
-    pub fn chapters(&self) -> js_sys::Array {
-        self.player.chapter_list().into_iter().map(|(a, b, t)| -> JsValue { js_sys::Array::of3(&a.into(), &b.into(), &t.into()).into() }).collect()
+    /// The film's slides, for a page that steps through them: `[[start, end, title], …]`
+    /// (seconds), its sections if it has several, else none.
+    pub fn slides(&self) -> js_sys::Array {
+        self.player.slide_list().into_iter().map(|(a, b, t)| -> JsValue { js_sys::Array::of3(&a.into(), &b.into(), &t.into()).into() }).collect()
     }
 
     /// The film's captions: `[[start, end, text], …]` (seconds), for a page showing them itself.

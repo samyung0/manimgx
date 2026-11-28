@@ -1179,8 +1179,11 @@ impl Player {
 
     /// The film's chapters (start, end, title, seconds): its sections, or else its plays.
     #[cfg(feature = "web")]
-    pub(crate) fn chapter_list(&self) -> Vec<(f64, f64, String)> {
-        self.chapters()
+    pub(crate) fn slide_list(&self) -> Vec<(f64, f64, String)> {
+        match self.shown_notes() {
+            Some(n) if n.sections.len() > 1 => n.chapters(self.duration()),
+            _ => Vec::new(),
+        }
     }
 
     /// The film's captions: (start, end, text), seconds.
