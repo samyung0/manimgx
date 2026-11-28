@@ -9,7 +9,7 @@ use std::rc::Rc;
 use wasm_bindgen::prelude::*;
 
 use crate::player::{self, Ask, Cursor, Modifiers, Screen, Wake};
-use crate::render::{GPU, Gpu, with_gpu};
+use crate::render::{GPU, Gpu, Orbit, after, turned, with_gpu};
 use crate::text::Fonts;
 
 thread_local! {
@@ -46,8 +46,7 @@ pub async fn init(fonts: Vec<js_sys::Uint8Array>) -> Result<(), JsError> {
 #[wasm_bindgen]
 pub struct Player {
     player: player::Player,
-    turn: [f32; 2], // the viewer's yaw and pitch of a 3D view (`orbit`), and zoom
-    zoomed: f32,
+    view: Orbit, // the viewer's hold on a 3D view's camera (`orbit`, `zoom`, `turnView`)
 }
 
 #[wasm_bindgen]
@@ -64,7 +63,7 @@ impl Player {
         })
         .and_then(|s| s)
         .map_err(error)?;
-        Ok(Player { player: player::Player::new(screen, fonts, player::Options { time, playing, mac }), turn: [0.0; 2], zoomed: 1.0 })
+        Ok(Player { player: player::Player::new(screen, fonts, player::Options { time, playing, mac }), view: Orbit::default() })
     }
 
     /// Take in the next bytes of its director's stream.
@@ -200,25 +199,40 @@ impl Player {
         self.player.scene().map(str::to_owned)
     }
 
-    /// The director's interactive objects drawn in the frame shown: `[{id, label, move, rotate,
-    /// scale}]`, the last three what its viewer may do to it.
-    pub fn objects(&self) -> js_sys::Array {
+    /// The director's interactive objects in the frame shown (drawn in it, or with stops that
+    /// stand for it): `{id, label, move, rotate, scale, …}`, the three what its viewer may do to
+    /// it, and the rest as the director's note has it (points in scene units: see `objects` in
+    /// the take's notes): `pivot` [x, y, z], `followers` [ids] and `follows` (id), which the
+    /// player keeps itself, and `along`, `within`, `snap`, `step`, `target`, `tolerance`,
+    /// `values`, `handles`, `at`, which its page does.
+    pub fn objects(&self) -> Result<js_sys::Array, JsError> {
         let set = |o: &js_sys::Object, k: &str, v: JsValue| {
             let _ = js_sys::Reflect::set(o, &k.into(), &v);
         };
-        self.player
-            .objects()
-            .into_iter()
-            .map(|object| -> JsValue {
-                let o = js_sys::Object::new();
-                set(&o, "id", object.id.into());
-                set(&o, "label", object.label.into());
-                set(&o, "move", object.moves.into());
-                set(&o, "rotate", object.rotate.into());
-                set(&o, "scale", object.scale.into());
-                o.into()
-            })
-            .collect()
+        let mut out = Vec::new();
+        for object in self.player.objects() {
+            let o = js_sys::Object::new();
+            set(&o, "id", object.id.into());
+            set(&o, "label", object.label.into());
+            set(&o, "move", object.moves.into());
+            set(&o, "rotate", object.rotate.into());
+            set(&o, "scale", object.scale.into());
+            let json = |v: String| js_sys::JSON::parse(&v).map_err(|_| error("an object's note is not JSON"));
+            if let Some(p) = object.pivot {
+                set(&o, "pivot", json(format!("{p:?}"))?);
+            }
+            if !object.followers.is_empty() {
+                set(&o, "followers", json(format!("{:?}", object.followers))?);
+            }
+            if let Some(leader) = object.follows {
+                set(&o, "follows", leader.into());
+            }
+            for (k, v) in &object.rest {
+                set(&o, k, json(v.to_string())?);
+            }
+            out.push(JsValue::from(o));
+        }
+        Ok(out.into_iter().collect())
     }
 
     /// The topmost interactive object at (x, y), pixels from the canvas's top left: its id, or
@@ -255,22 +269,33 @@ impl Player {
     /// until `resetView()`: `yaw` radians round the world's up (z), `pitch` round the camera's
     /// own right, about the scene camera's focus. Each call replaces the last; the zoom stays.
     pub fn orbit(&mut self, yaw: f64, pitch: f64) {
-        let zoom = self.zoomed;
-        self.turn = [yaw as f32, pitch as f32];
-        self.player.orbit(Some([yaw as f32, pitch as f32, zoom]));
+        (self.view.yaw, self.view.pitch) = (yaw as f32, pitch as f32);
+        self.player.orbit(Some(self.view));
     }
 
     /// The viewer's zoom of a 3D view: `factor` times closer than the scene's camera (1: as it
     /// is). Each call replaces the last; the turn stays.
     pub fn zoom(&mut self, factor: f64) {
-        self.zoomed = factor as f32;
-        self.player.orbit(Some([self.turn[0], self.turn[1], self.zoomed]));
+        self.view.zoom = factor as f32;
+        self.player.orbit(Some(self.view));
+    }
+
+    /// Turn the whole scene of a 3D view by `angle` radians about the world's axis `axis` (0, 1,
+    /// 2: x, y, z) through the camera's focus, on top of the turns before it (as `turn` does an
+    /// object), until `resetView()`; the orbit and zoom stay.
+    #[wasm_bindgen(js_name = turnView)]
+    pub fn turn_view(&mut self, axis: u32, angle: f64) -> Result<(), JsError> {
+        let mut a = [0.0; 3];
+        *a.get_mut(axis as usize).ok_or_else(|| error("an axis is 0, 1 or 2"))? = 1.0;
+        self.view.turn = after(&turned([0.0; 3], a, angle as f32), &self.view.turn);
+        self.player.orbit(Some(self.view));
+        Ok(())
     }
 
     /// Let the viewer's turn and zoom go: the scene's own camera again.
     #[wasm_bindgen(js_name = resetView)]
     pub fn reset_view(&mut self) {
-        (self.turn, self.zoomed) = ([0.0; 2], 1.0);
+        self.view = Orbit::default();
         self.player.orbit(None);
     }
 
@@ -280,9 +305,61 @@ impl Player {
         self.player.three_d()
     }
 
-    /// Let every pose go: the objects drawn as the film has them.
+    /// Turn object `id` by `angle` radians about the world's axis `axis` (0, 1, 2: x, y, z)
+    /// through its pivot or centre, on top of its pose and spin, its followers with it, until
+    /// `reset()`. Whether it is in the frame shown (false for an axis past 2).
+    pub fn turn(&mut self, id: u32, axis: u32, angle: f64) -> bool {
+        self.player.turn(id, axis as usize, angle)
+    }
+
+    /// Show object `id`'s stop `index` (its frame with the object at its `values[index]`, as the
+    /// director drew it) instead of the film's frame; none: the film's frame again. Until
+    /// `reset()`. Whether the film has that stop.
+    pub fn stop(&mut self, id: u32, index: Option<u32>) -> bool {
+        self.player.stop(id, index)
+    }
+
+    /// Where (x, y), canvas pixels from its top left, is in the scene, through the camera of the
+    /// frame shown: [x, y, z], scene units, on the scene's plane at height `z` (0 if none; a 2D
+    /// film's plane). None: nothing shown yet, or that plane is edge on there.
+    #[wasm_bindgen(js_name = toScene)]
+    pub fn to_scene(&self, x: f64, y: f64, z: Option<f64>) -> Option<Vec<f32>> {
+        self.player.to_scene(x, y, z.unwrap_or(0.0)).map(|p| p.to_vec())
+    }
+
+    /// Where the scene's point (x, y, z) (z: 0 if none) shows on the canvas, through the camera of
+    /// the frame shown: [x, y], pixels from its top left. None: nothing shown yet, or it is
+    /// behind the camera.
+    #[wasm_bindgen(js_name = toCanvas)]
+    pub fn to_canvas(&self, x: f64, y: f64, z: Option<f64>) -> Option<Vec<f32>> {
+        self.player.to_canvas([x as f32, y as f32, z.unwrap_or(0.0) as f32]).map(|p| p.to_vec())
+    }
+
+    /// Let every pose go, and a stop shown: the objects drawn as the film has them.
     pub fn reset(&mut self) {
         self.player.reset();
+    }
+
+    /// The film's chapters, its slides: `[[start, end, title], …]` (seconds), its sections if it
+    /// has several, else its plays.
+    pub fn chapters(&self) -> js_sys::Array {
+        self.player.chapter_list().into_iter().map(|(a, b, t)| -> JsValue { js_sys::Array::of3(&a.into(), &b.into(), &t.into()).into() }).collect()
+    }
+
+    /// The film's captions: `[[start, end, text], …]` (seconds), for a page showing them itself.
+    pub fn captions(&self) -> js_sys::Array {
+        self.player.caption_list().into_iter().map(|(a, b, t)| -> JsValue { js_sys::Array::of3(&a.into(), &b.into(), &t.into()).into() }).collect()
+    }
+
+    /// How fast it plays: 1 as made, 2 twice as fast.
+    #[wasm_bindgen(getter)]
+    pub fn rate(&self) -> f64 {
+        self.player.rate()
+    }
+
+    #[wasm_bindgen(setter)]
+    pub fn set_rate(&mut self, rate: f64) -> Result<(), JsError> {
+        self.player.set_rate(rate).map_err(error)
     }
 
     /// Show the player's own controls (and what it flashes, and its keys' list), or not: a page

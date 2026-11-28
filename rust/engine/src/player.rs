@@ -29,6 +29,8 @@ const IDLE: Duration = Duration::from_secs(2); // the controls hide after this, 
 const FLASH: Duration = Duration::from_millis(700); // what was done shows this long
 const COUNTING: Duration = Duration::from_millis(2); // how often a frame's count is looked for
 const RATES: [f64; 8] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
+#[cfg(feature = "web")]
+const AXES: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]; // the world's x, y, z
 
 /// The film's clock: seconds, held, or running from an instant at a rate.
 #[derive(Clone, Copy, PartialEq)]
@@ -119,7 +121,9 @@ struct Section {
 }
 
 /// An object its viewer may hold: its id (the take's OWNERS name its records by it), its label,
-/// and what may be done to it.
+/// and what may be done to it; what it turns about (`pivot`, a point of the scene), the objects
+/// posed with it (`followers`; each names it as the one it `follows`). The rest of what the
+/// director said of it (constraints its page keeps, its stops' values) goes to the page as it is.
 #[derive(Deserialize, Clone)]
 #[cfg_attr(not(feature = "web"), allow(dead_code))] // read by the page (`web`)
 pub(crate) struct Object {
@@ -132,6 +136,14 @@ pub(crate) struct Object {
     pub(crate) rotate: bool,
     #[serde(default)]
     pub(crate) scale: bool,
+    #[serde(default)]
+    pub(crate) pivot: Option<[f32; 3]>,
+    #[serde(default)]
+    pub(crate) followers: Vec<u32>,
+    #[serde(default)]
+    pub(crate) follows: Option<u32>,
+    #[serde(flatten)]
+    pub(crate) rest: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -1016,18 +1028,35 @@ impl Player {
         Some([x as f32, y as f32, (x + w) as f32, (y + h) as f32])
     }
 
-    /// The director's interactive objects in the frame drawn last.
+    /// The director's interactive objects in the frame drawn last: those it draws, and those
+    /// whose stops stand for it.
     #[cfg(feature = "web")]
     pub(crate) fn objects(&self) -> Vec<Object> {
         let listed = self.shown_notes().map_or(&[][..], |n| &n.objects[..]);
-        self.takes.objects().into_iter().filter_map(|id| listed.iter().find(|o| o.id == id).cloned()).collect()
+        let mut ids = self.takes.objects();
+        ids.extend(self.takes.stopped().into_iter().filter(|id| !ids.contains(id)).collect::<Vec<_>>());
+        ids.into_iter().filter_map(|id| listed.iter().find(|o| o.id == id).cloned()).collect()
     }
 
-    /// The topmost interactive object at (x, y), pixels from the screen's top left.
+    /// What the director said of object `id`.
+    #[cfg(feature = "web")]
+    fn object(&self, id: u32) -> Option<&Object> {
+        self.shown_notes()?.objects.iter().find(|o| o.id == id)
+    }
+
+    /// Object `id`'s pivot and followers.
+    #[cfg(feature = "web")]
+    fn held(&self, id: u32) -> (Option<[f32; 3]>, Vec<u32>) {
+        self.object(id).map_or((None, Vec::new()), |o| (o.pivot, o.followers.clone()))
+    }
+
+    /// The topmost interactive object at (x, y), pixels from the screen's top left (a follower's
+    /// leader for the follower).
     #[cfg(feature = "web")]
     pub(crate) fn pick(&self, x: f64, y: f64) -> Option<u32> {
         let [x0, y0, ..] = self.place()?;
-        self.takes.pick(x as f32 - x0, y as f32 - y0)
+        let id = self.takes.pick(x as f32 - x0, y as f32 - y0)?;
+        Some(self.object(id).and_then(|o| o.follows).unwrap_or(id))
     }
 
     /// Object `id`'s bounds in the frame drawn last, as drawn: pixels, x0, y0, x1, y1.
@@ -1038,25 +1067,61 @@ impl Player {
     }
 
     /// Hold object `id` moved by (dx, dy) pixels, turned by `angle` radians (clockwise) and scaled
-    /// by `scale` about its centre, until `reset`. Whether it is in the frame drawn last.
+    /// by `scale` about its pivot or centre, its followers with it, until `reset`. Whether it is
+    /// in the frame drawn last.
     #[cfg(feature = "web")]
     pub(crate) fn pose(&mut self, id: u32, dx: f64, dy: f64, angle: f64, scale: f64) -> bool {
         self.due = true;
-        self.takes.pose(id, [dx as f32, dy as f32], angle as f32, scale as f32)
+        let (pivot, followers) = self.held(id);
+        self.takes.pose(id, [dx as f32, dy as f32], angle as f32, scale as f32, pivot, &followers)
     }
 
-    /// Turn object `id` in 3D about its centre by a drag of (dx, dy) pixels, as a trackball.
+    /// Turn object `id` in 3D about its pivot or centre by a drag of (dx, dy) pixels, as a
+    /// trackball, its followers with it.
     #[cfg(feature = "web")]
     pub(crate) fn spin(&mut self, id: u32, dx: f64, dy: f64) -> bool {
         self.due = true;
-        self.takes.spin(id, [dx as f32, dy as f32])
+        let (pivot, followers) = self.held(id);
+        self.takes.spin(id, [dx as f32, dy as f32], pivot, &followers)
     }
 
-    /// The viewer's turn and zoom of a 3D view's camera (None: the scene's own).
+    /// Turn object `id` by `angle` radians about the world's axis `axis` (0, 1, 2: x, y, z)
+    /// through its pivot or centre, its followers with it. Whether it is in the frame drawn last.
     #[cfg(feature = "web")]
-    pub(crate) fn orbit(&mut self, turn: Option<[f32; 3]>) {
+    pub(crate) fn turn(&mut self, id: u32, axis: usize, angle: f64) -> bool {
+        let Some(axis) = AXES.get(axis).copied() else { return false };
+        self.due = true;
+        let (pivot, followers) = self.held(id);
+        self.takes.turn(id, axis, angle as f32, pivot, &followers)
+    }
+
+    /// The viewer's hold on a 3D view's camera (None: the scene's own).
+    #[cfg(feature = "web")]
+    pub(crate) fn orbit(&mut self, turn: Option<crate::render::Orbit>) {
         self.due = true;
         self.takes.orbit(turn);
+    }
+
+    /// Show object `id`'s stop `index` instead of the film's frame (None: the film's frame),
+    /// until `reset`. Whether the take has it.
+    #[cfg(feature = "web")]
+    pub(crate) fn stop(&mut self, id: u32, index: Option<u32>) -> bool {
+        self.due = true;
+        self.takes.stop(index.map(|k| (id, k)))
+    }
+
+    /// Where pixel (x, y) from the screen's top left is in the scene, on its plane at height `z`.
+    #[cfg(feature = "web")]
+    pub(crate) fn to_scene(&self, x: f64, y: f64, z: f64) -> Option<[f32; 3]> {
+        let [x0, y0, ..] = self.place()?;
+        self.takes.to_scene(x as f32 - x0, y as f32 - y0, z as f32)
+    }
+
+    /// Where point `p` of the scene shows: pixels from the screen's top left.
+    #[cfg(feature = "web")]
+    pub(crate) fn to_canvas(&self, p: [f32; 3]) -> Option<[f32; 2]> {
+        let [x0, y0, ..] = self.place()?;
+        self.takes.to_pixels(p).map(|[x, y]| [x + x0, y + y0])
     }
 
     /// Whether the frame drawn last is a 3D view's.
@@ -1065,11 +1130,42 @@ impl Player {
         self.takes.three_d
     }
 
-    /// Let every pose go.
+    /// Let every pose go, and a stop shown.
     #[cfg(feature = "web")]
     pub(crate) fn reset(&mut self) {
         self.due = true;
         self.takes.reset();
+    }
+
+    /// The film's chapters (start, end, title, seconds): its sections, or else its plays.
+    #[cfg(feature = "web")]
+    pub(crate) fn chapter_list(&self) -> Vec<(f64, f64, String)> {
+        self.chapters()
+    }
+
+    /// The film's captions: (start, end, text), seconds.
+    #[cfg(feature = "web")]
+    pub(crate) fn caption_list(&self) -> Vec<(f64, f64, String)> {
+        self.shown_notes().map_or(Vec::new(), |n| n.captions.iter().map(|c| (c.start, c.end, c.text.clone())).collect())
+    }
+
+    /// How fast the film plays: 1 as it was made.
+    #[cfg(feature = "web")]
+    pub(crate) fn rate(&self) -> f64 {
+        self.clock.rate
+    }
+
+    /// Play the film `rate` times as fast, from the time it is at.
+    #[cfg(feature = "web")]
+    pub(crate) fn set_rate(&mut self, rate: f64) -> Result<(), String> {
+        if !(rate.is_finite() && rate > 0.0) {
+            return Err(format!("a rate is positive and finite, not {rate}"));
+        }
+        let t = self.clock.now();
+        self.clock.rate = rate;
+        self.clock.set(t);
+        self.due = true;
+        Ok(())
     }
 
     /// Show its own controls, or not (a page drawing its own).

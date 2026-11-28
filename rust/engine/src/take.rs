@@ -15,6 +15,12 @@
 //! (u32 count, then per run its first record, its records and its object's id, u32 each), until
 //! the next OWNERS. A take without interactive objects has none.
 //!
+//! STOP is a frame outside the film's time: how frame `frame` looks with an object's value at one
+//! of its stops (an object whose `values` the director rendered one by one, for its viewer to
+//! drag between). Its object's id, the stop's index and the frame (u32 each), then the fields of
+//! a FRAME after its repeat count (view, records array, cameras). The OWNERS before it name its
+//! records too.
+//!
 //! ENVIRONMENT carries an environment's picture (the light around a 3D view: `environment`), sent
 //! when it is added, before any frame that shows it.
 //!
@@ -50,6 +56,7 @@ pub(crate) const ARRAY: u8 = 11;
 pub(crate) const END: u8 = 12;
 pub(crate) const ENVIRONMENT: u8 = 13;
 pub(crate) const OWNERS: u8 = 15;
+pub(crate) const STOP: u8 = 16;
 
 /// The keys a record draws: shapes, brushes (fill and stroke, of both paints), texture.
 pub(crate) const KEYS: usize = 7;
@@ -255,6 +262,19 @@ impl Writer {
         let at = self.begin(OWNERS);
         self.put(&(runs.len() as u32).to_le_bytes());
         self.put(bytemuck::cast_slice(runs));
+        self.end(at);
+    }
+    /// Frame `frame` with object `object` at its stop `index` (Capy's take writer sends them).
+    #[cfg(test)]
+    pub(crate) fn stop(&mut self, object: u32, index: u32, frame: u32, view: &[u8], records: &[u8]) {
+        let key = self.array(Kind::Records, records.to_vec(), None);
+        let at = self.begin(STOP);
+        for x in [object, index, frame] {
+            self.put(&x.to_le_bytes());
+        }
+        self.string(view);
+        self.put(&key.to_le_bytes());
+        self.put(&0u32.to_le_bytes());
         self.end(at);
     }
     pub(crate) fn note(&mut self, json: &str) {

@@ -8,9 +8,13 @@
 //! scene failed replaces it only if it got there.
 //!
 //! A viewer may hold the director's interactive objects (`OWNERS`, see `take`): find one under the
-//! pointer (`pick`), outline it (`bounds`) and pose it (`pose`: moved, turned, scaled; `spin`: in
-//! 3D), drawn so until the poses are let go (`reset`). A viewer may also take a 3D view's camera
-//! round its focus and closer (`orbit`), every frame seen so until it is let go (`orbit(None)`).
+//! pointer (`pick`), outline it (`bounds`) and pose it (`pose`: moved, turned, scaled, about its
+//! centre or a pivot; `spin` and `turn`: in 3D), its followers posed with it, drawn so until the
+//! poses are let go (`reset`); or show one of an object's stops (`stop`: a frame the director
+//! drew with the object's value at one of its values, `STOP`). A viewer may also take a 3D view's
+//! camera round its focus and closer (`orbit`), every frame seen so until it is let go
+//! (`orbit(None)`). Where a pixel of the frame drawn last is in the scene, and back: `to_scene`,
+//! `to_pixels`.
 //!
 //! It is the player's (see `player`): in a window and on a page's canvas alike.
 
@@ -18,7 +22,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::pack::{self, Kind};
-use crate::render::{Camera, Frame, Gpu, Mat34, Player, Record, after, orbited, turned};
+use crate::render::{Camera, Frame, Gpu, IDENTITY, Mat34, Orbit, Player, Record, after, orbited, turned};
 use crate::take::{self, Fields};
 
 /// Bytes of shapes, brushes and textures a take's player holds: past it, what was drawn longest
@@ -58,7 +62,15 @@ fn bytes(blob: &Blob) -> std::borrow::Cow<'_, [u8]> {
 /// record, records, object id), in the order they are drawn.
 type Owners = Arc<[[u32; 3]]>;
 
-/// A distinct frame of a take: shown from frame `first` until the next one's; its view and
+/// A frame of a take: one of its distinct frames, or a stop of an object's (`STOP`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum At {
+    Line(usize),     // its distinct frames' (`shots`)
+    Stop(u32, u32), // object, stop
+}
+
+/// A distinct frame of a take: shown from frame `first` until the next one's (a stop: the frame
+/// it stands for); its view and
 /// records array, its cameras' (key, width, height, view, records array), and its interactive
 /// objects' records.
 struct Shot {
@@ -202,6 +214,7 @@ pub(crate) struct Take {
     pack: Pack,
     recipes: HashMap<u64, Recipe>,
     shots: Vec<Shot>,
+    stops: HashMap<(u32, u32), Shot>, // by object and stop
     owners: Owners, // the interactive objects' records in the frames now coming (OWNERS)
     used: HashMap<u64, u64>, // a key the player holds → the draw that last drew it
     draws: u64,
@@ -232,7 +245,7 @@ impl Take {
     #[cfg(any(feature = "python", test))]
     pub(crate) fn frame_views(&mut self, frame: u32) -> Result<Vec<Frame>, String> {
         if frame >= self.frames { return Err(format!("frame {frame} is outside the take's {} frames", self.frames)); }
-        self.views(self.shot(frame).ok_or("the take has no recorded frames")?)
+        self.views(At::Line(self.shot(frame).ok_or("the take has no recorded frames")?))
     }
 
     /// Each recorded shot's first frame and repeat count, without expanding its held frames.
@@ -257,10 +270,21 @@ impl Take {
         Some(self.shots.partition_point(|s| s.first <= frame).saturating_sub(1).min(last))
     }
 
-    /// Shot `at`'s views (its cameras', then the frame), everything they draw in the player.
-    fn views(&mut self, at: usize) -> Result<Vec<Frame>, String> {
-        let Take { shots, pack, player, recipes, used, .. } = self;
-        let shot = &shots[at];
+    /// The frame `at` (a shot, or a stop).
+    fn at(&self, at: At) -> Option<&Shot> {
+        match at {
+            At::Line(i) => self.shots.get(i),
+            At::Stop(id, k) => self.stops.get(&(id, k)),
+        }
+    }
+
+    /// Frame `at`'s views (its cameras', then the frame), everything they draw in the player.
+    fn views(&mut self, at: At) -> Result<Vec<Frame>, String> {
+        let Take { shots, stops, pack, player, recipes, used, .. } = self;
+        let shot = match at {
+            At::Line(i) => &shots[i],
+            At::Stop(id, k) => stops.get(&(id, k)).ok_or("the take has no such stop")?,
+        };
         let mut cameras = Vec::with_capacity(shot.cameras.len());
         for (key, width, height, view, records) in &shot.cameras {
             cameras.push((*key, *width, *height, view.clone(), pack.get(*records)?.to_vec()));
@@ -327,14 +351,27 @@ pub(crate) enum Settled {
 pub(crate) struct Projector {
     pub(crate) shown: Option<Take>,
     pub(crate) coming: Option<Take>, // until it reaches the moment shown, or ends
-    drawn: Option<(u32, usize, (u32, u32))>, // the take, shot and size last drawn
+    drawn: Option<(u32, At, (u32, u32))>, // the take, frame and size last drawn
     takes: u32,                      // takes begun
     pending: Vec<u8>,                // the start of a message still arriving
     count: Count,
     poses: HashMap<u32, Mat34>,      // the viewer's, by object: placements of the world
     held: Option<(Frame, Owners)>,   // the frame last drawn, unposed, if it has interactive objects
-    turn: Option<[f32; 3]>,          // the viewer's on a 3D view's camera: yaw, pitch, zoom
+    turn: Option<Orbit>,             // the viewer's on a 3D view's camera
+    stop: Option<(u32, u32)>,        // the object's stop shown instead of the film's frame
+    seen: Option<(Vec<f32>, u32)>,   // the view last drawn (as drawn), and the film's frame then
     pub(crate) three_d: bool,        // the frame last drawn is a 3D view's
+}
+
+/// The fields of a FRAME after its repeat count (and of a STOP after its frame): a shot from
+/// frame `first`.
+fn shot(f: &mut Fields, first: u32, owners: Owners) -> Result<Shot, String> {
+    let (view, records) = (f.string()?.to_vec(), f.u64()?);
+    let mut cameras = Vec::new();
+    for _ in 0..f.u32()? {
+        cameras.push((f.u64()?, f.u32()?, f.u32()?, f.string()?.to_vec(), f.u64()?));
+    }
+    Ok(Shot { first, view, records, cameras, owners })
 }
 
 impl Projector {
@@ -374,7 +411,7 @@ impl Projector {
             let (width, height, fps) = (f.u32()?, f.u32()?, f.f64()?);
             if width == 0 || height == 0 || !fps.is_finite() || fps <= 0.0 { return Err("a take needs positive dimensions and a finite positive frame rate".into()); }
             self.takes += 1;
-            let fresh = Take { number: self.takes, size: (width, height), player: Player::new(width, height, 4), pack: Pack::default(), recipes: HashMap::new(), shots: Vec::new(), owners: Owners::default(), used: HashMap::new(), draws: 0, frames: 0, fps, ended: false, failed: false };
+            let fresh = Take { number: self.takes, size: (width, height), player: Player::new(width, height, 4), pack: Pack::default(), recipes: HashMap::new(), shots: Vec::new(), stops: HashMap::new(), owners: Owners::default(), used: HashMap::new(), draws: 0, frames: 0, fps, ended: false, failed: false };
             // the first take is shown at once; a later one comes in beside it
             match self.shown {
                 None => self.shown = Some(fresh),
@@ -421,21 +458,31 @@ impl Projector {
                 return Ok(());
             }
             take::FRAME => {
-                let (repeat, view, records) = (f.u32()?, f.string()?.to_vec(), f.u64()?);
+                let repeat = f.u32()?;
                 if repeat == 0 { return Err("a recorded frame needs a positive repeat count".into()); }
                 let frames = t.frames.checked_add(repeat).ok_or("the take has too many frames")?;
-                let mut cameras = Vec::new();
-                for _ in 0..f.u32()? {
-                    cameras.push((f.u64()?, f.u32()?, f.u32()?, f.string()?.to_vec(), f.u64()?));
-                }
-                t.shots.push(Shot { first: t.frames, view, records, cameras, owners: t.owners.clone() });
+                t.shots.push(shot(&mut f, t.frames, t.owners.clone())?);
                 t.frames = frames;
+                return Ok(());
+            }
+            take::STOP => {
+                let (id, index, frame) = (f.u32()?, f.u32()?, f.u32()?);
+                t.stops.insert((id, index), shot(&mut f, frame, t.owners.clone())?);
                 return Ok(());
             }
             op => return Err(format!("unknown message {op} in the take")),
         };
         t.recipes.insert(recipe.0, recipe.1);
         Ok(())
+    }
+
+    /// What is drawn of take `t` at `time`: the stop shown, if it has it, or the shot then.
+    fn at(stop: Option<(u32, u32)>, t: &Take, time: f64) -> Option<At> {
+        let line = t.shot(t.frame(time))?;
+        Some(match stop {
+            Some((id, k)) if t.stops.contains_key(&(id, k)) => At::Stop(id, k),
+            _ => At::Line(line),
+        })
     }
 
     /// The take shown at `time` seconds: the coming one replaces it once it has that moment, or
@@ -455,7 +502,7 @@ impl Projector {
     /// Whether the frame at `time`, at `size`, is what was drawn last (nothing to draw again).
     pub(crate) fn drawn(&self, time: f64, size: (u32, u32)) -> bool {
         let Some(t) = self.shown.as_ref() else { return true };
-        t.shot(t.frame(time)).is_none_or(|at| self.drawn == Some((t.number, at, size)))
+        Self::at(self.stop, t, time).is_none_or(|at| self.drawn == Some((t.number, at, size)))
     }
 
     /// Draw the frame at `time` of the shown take at `size` (its proportions; a view is
@@ -464,17 +511,18 @@ impl Projector {
     /// (`submitted`, then `settle`).
     pub(crate) fn encode(&mut self, gpu: &mut Gpu, time: f64, size: (u32, u32)) -> Result<Option<wgpu::CommandEncoder>, String> {
         let Some(t) = self.shown.as_mut() else { return Ok(None) };
-        let Some(at) = t.shot(t.frame(time)) else { return Ok(None) };
+        let Some(at) = Self::at(self.stop, t, time) else { return Ok(None) };
         if (t.player.width, t.player.height) != size {
             (t.player.width, t.player.height, t.player.targets) = (size.0, size.1, None);
         }
         let views = t.views(at)?;
-        let owners = t.shots[at].owners.clone();
+        let owners = t.at(at).expect("drawn").owners.clone();
         let mut views = resized(&views, t.size, size);
-        if let Some([yaw, pitch, zoom]) = self.turn {
-            orbited(&mut views.to_mut().last_mut().expect("a shot's frame").view, yaw, pitch, zoom);
+        if let Some(turn) = &self.turn {
+            orbited(&mut views.to_mut().last_mut().expect("a shot's frame").view, turn);
         }
         self.three_d = views.last().is_some_and(|f| f.view.get(39).is_some_and(|&x| x > 0.5));
+        self.seen = views.last().map(|f| (f.view.clone(), t.frame(time)));
         let views = hold(&mut self.held, &self.poses, views, owners);
         let (mut encoder, _, composited) = t.player.encode(gpu, &views)?;
         self.drawn = Some((t.number, at, size));
@@ -590,33 +638,57 @@ impl Projector {
         })
     }
 
-    /// Pose object `id` as the viewer holds it: moved by (dx, dy) pixels of the frame last drawn,
-    /// turned by `angle` radians (clockwise) and scaled by `scale` about its centre, as it is
-    /// without a pose. Whether it is in that frame.
-    pub(crate) fn pose(&mut self, id: u32, by: [f32; 2], angle: f32, scale: f32) -> bool {
-        let Some((frame, owners)) = self.held.as_ref() else { return false };
-        let Some(player) = self.shown.as_ref().map(|t| &t.player) else { return false };
+    /// Object `id`'s records in the frame last drawn, unposed, and that frame's camera and player.
+    fn unposed(&self, id: u32) -> Option<(Vec<Record>, Camera, &Player)> {
+        let (frame, owners) = self.held.as_ref()?;
+        let player = &self.shown.as_ref()?.player;
         let records: Vec<Record> = runs(owners, frame.records.len()).filter(|&(_, o)| o == id).map(|(k, _)| frame.records[k]).collect();
-        let Some([lo, hi]) = player.store.world_bounds(&records) else { return false };
-        let centre = [0, 1, 2].map(|i| (lo[i] + hi[i]) / 2.0);
-        let Some(t) = Camera::new(&frame.view).pose(records[0].overlay(), centre, by, angle, scale) else { return false };
-        self.poses.insert(id, t);
+        (!records.is_empty()).then(|| (records, Camera::new(&frame.view), player))
+    }
+
+    /// What object `id` turns about, unposed: `pivot` (a point of the scene), or else its centre.
+    fn centre(&self, id: u32, pivot: Option<[f32; 3]>) -> Option<[f32; 3]> {
+        if pivot.is_some() {
+            return self.unposed(id).and(pivot);
+        }
+        let (records, _, player) = self.unposed(id)?;
+        let [lo, hi] = player.store.world_bounds(&records)?;
+        Some([0, 1, 2].map(|i| (lo[i] + hi[i]) / 2.0))
+    }
+
+    /// Hold object `id` and its `followers` placed by `t`.
+    fn hold_pose(&mut self, id: u32, t: Mat34, followers: &[u32]) {
+        for &o in std::iter::once(&id).chain(followers) {
+            self.poses.insert(o, t);
+        }
         self.drawn = None;
+    }
+
+    /// Pose object `id` as the viewer holds it: moved by (dx, dy) pixels of the frame last drawn,
+    /// turned by `angle` radians (clockwise) and scaled by `scale` about `pivot` (a point of the
+    /// scene) or else its centre, as it is without a pose; its `followers` placed the same.
+    /// Whether it is in that frame.
+    pub(crate) fn pose(&mut self, id: u32, by: [f32; 2], angle: f32, scale: f32, pivot: Option<[f32; 3]>, followers: &[u32]) -> bool {
+        let Some(centre) = self.centre(id, pivot) else { return false };
+        let Some((records, camera, _)) = self.unposed(id) else { return false };
+        let Some(t) = camera.pose(records[0].overlay(), centre, by, angle, scale) else { return false };
+        self.hold_pose(id, t, followers);
         true
     }
 
-    /// Turn object `id` in 3D about its centre as a trackball turns: by a drag of `by` pixels of
-    /// the frame last drawn (rows down), on top of its pose. A drag across it turns it about two
-    /// radians. Whether it is in that frame.
-    pub(crate) fn spin(&mut self, id: u32, by: [f32; 2]) -> bool {
-        let Some(b) = self.bounds(id) else { return false };
-        let Some((frame, owners)) = self.held.as_ref() else { return false };
-        let Some(player) = self.shown.as_ref().map(|t| &t.player) else { return false };
-        let records: Vec<Record> = runs(owners, frame.records.len()).filter(|&(_, o)| o == id).map(|(k, _)| frame.records[k]).collect();
-        let Some([lo, hi]) = player.store.world_bounds(&records) else { return false };
-        let now = self.poses.get(&id).copied().unwrap_or([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]]);
-        let c = [0, 1, 2].map(|i| (lo[i] + hi[i]) / 2.0);
-        let centre = now.map(|r| r[0] * c[0] + r[1] * c[1] + r[2] * c[2] + r[3]);
+    /// Object `id`'s pose now, and what it turns about as posed.
+    fn posed_centre(&self, id: u32, pivot: Option<[f32; 3]>) -> Option<(Mat34, [f32; 3])> {
+        let c = self.centre(id, pivot)?;
+        let now = self.poses.get(&id).copied().unwrap_or(IDENTITY);
+        Some((now, now.map(|r| r[0] * c[0] + r[1] * c[1] + r[2] * c[2] + r[3])))
+    }
+
+    /// Turn object `id` in 3D about its pivot or centre as a trackball turns: by a drag of `by`
+    /// pixels of the frame last drawn (rows down), on top of its pose, its followers with it. A
+    /// drag across it turns it about two radians. Whether it is in that frame.
+    pub(crate) fn spin(&mut self, id: u32, by: [f32; 2], pivot: Option<[f32; 3]>, followers: &[u32]) -> bool {
+        let (Some(b), Some((now, centre))) = (self.bounds(id), self.posed_centre(id, pivot)) else { return false };
+        let Some((frame, _)) = self.held.as_ref() else { return false };
         // a drag right turns its front right (about the screen's up), a drag down turns it down
         let [right, up, _] = Camera::new(&frame.view).axes();
         let axis = [0, 1, 2].map(|i| up[i] * by[0] + right[i] * by[1]);
@@ -626,26 +698,66 @@ impl Projector {
         }
         let radius = ((b[2] - b[0]).max(b[3] - b[1]) / 2.0).max(40.0);
         let angle = by[0].hypot(by[1]) / radius;
-        self.poses.insert(id, after(&turned(centre, axis.map(|x| x / length), angle), &now));
-        self.drawn = None;
+        self.hold_pose(id, after(&turned(centre, axis.map(|x| x / length), angle), &now), followers);
         true
     }
 
-    /// Take a 3D view's camera round its focus (`yaw` round the world's up, `pitch` round its own
-    /// right, radians) and `zoom` times closer, on top of the scene's camera, in every frame
-    /// drawn from now; None lets it go.
+    /// Turn object `id` by `angle` radians about the world's `axis` (a unit vector) through its
+    /// pivot or centre, on top of its pose, its followers with it. Whether it is in the frame
+    /// last drawn.
+    pub(crate) fn turn(&mut self, id: u32, axis: [f32; 3], angle: f32, pivot: Option<[f32; 3]>, followers: &[u32]) -> bool {
+        let Some((now, centre)) = self.posed_centre(id, pivot) else { return false };
+        self.hold_pose(id, after(&turned(centre, axis, angle), &now), followers);
+        true
+    }
+
+    /// Take a 3D view's camera round its focus, closer, and the scene turned (see `Orbit`), on
+    /// top of the scene's camera, in every frame drawn from now; None lets it go.
     #[cfg_attr(not(feature = "web"), allow(dead_code))] // the page's (`web`)
-    pub(crate) fn orbit(&mut self, turn: Option<[f32; 3]>) {
+    pub(crate) fn orbit(&mut self, turn: Option<Orbit>) {
         if self.turn != turn {
             self.turn = turn;
             self.drawn = None;
         }
     }
 
-    /// Let every pose go.
+    /// Show object `id`'s stop `index` instead of the film's frame (None: the film's frame
+    /// again), until `reset`. Whether the take has it.
+    pub(crate) fn stop(&mut self, stop: Option<(u32, u32)>) -> bool {
+        let has = stop.is_none_or(|k| self.shown.as_ref().is_some_and(|t| t.stops.contains_key(&k)));
+        if has && self.stop != stop {
+            self.stop = stop;
+            self.drawn = None;
+        }
+        has
+    }
+
+    /// The objects whose stops stand for the frame last drawn: in the same shot.
+    pub(crate) fn stopped(&self) -> Vec<u32> {
+        let (Some(t), Some((_, frame))) = (self.shown.as_ref(), self.seen.as_ref()) else { return Vec::new() };
+        let mut ids: Vec<u32> = t.stops.iter().filter(|(_, s)| t.shot(s.first) == t.shot(*frame)).map(|(&(id, _), _)| id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
+    /// Where pixel (x, y) of the frame last drawn (rows down) is on the scene's plane at height
+    /// `z`, through its camera. None: nothing drawn yet, or the plane is edge on or behind.
+    pub(crate) fn to_scene(&self, x: f32, y: f32, z: f32) -> Option<[f32; 3]> {
+        Camera::new(&self.seen.as_ref()?.0).to_scene([x, y], z)
+    }
+
+    /// Where point `p` of the scene shows on the frame last drawn: pixels (rows down). None:
+    /// nothing drawn yet, or it is behind the camera.
+    pub(crate) fn to_pixels(&self, p: [f32; 3]) -> Option<[f32; 2]> {
+        Camera::new(&self.seen.as_ref()?.0).to_pixels(p)
+    }
+
+    /// Let every pose go, and the stop shown.
     pub(crate) fn reset(&mut self) {
-        if !self.poses.is_empty() {
+        if !self.poses.is_empty() || self.stop.is_some() {
             self.poses.clear();
+            self.stop = None;
             self.drawn = None;
         }
     }
@@ -849,16 +961,16 @@ mod tests {
         p.feed(&w.drain()).unwrap();
         let t = p.shown.as_mut().unwrap();
         assert_eq!(&t.shots[0].owners[..], [[1, 1, 7]]);
-        let views = t.views(0).unwrap();
+        let views = t.views(At::Line(0)).unwrap();
         let owners = t.shots[0].owners.clone();
         hold(&mut p.held, &p.poses, (&views[..]).into(), owners.clone());
         assert_eq!(p.objects(), [7]);
         assert_eq!(p.bounds(7), Some([22.0, 26.0, 42.0, 38.0]), "its box, and 2 pixels of reach");
         assert_eq!((p.pick(32.0, 32.0), p.pick(32.0, 20.0), p.pick(3.0, 3.0)), (Some(7), None, None));
         // moved 10 right and 5 up; then turned a quarter clockwise and doubled
-        assert!(p.pose(7, [10.0, -5.0], 0.0, 1.0));
+        assert!(p.pose(7, [10.0, -5.0], 0.0, 1.0, None, &[]));
         assert_eq!(p.bounds(7), Some([32.0, 21.0, 52.0, 33.0]));
-        assert!(p.pose(7, [0.0, 0.0], std::f32::consts::FRAC_PI_2, 2.0));
+        assert!(p.pose(7, [0.0, 0.0], std::f32::consts::FRAC_PI_2, 2.0, None, &[]));
         let b = p.bounds(7).unwrap();
         assert!([b[0] - 22.0, b[1] - 14.0, b[2] - 42.0, b[3] - 50.0].iter().all(|d| d.abs() < 1e-3), "{b:?}");
         assert_eq!(p.pick(32.0, 18.0), Some(7));
@@ -870,13 +982,103 @@ mod tests {
         assert!([m[0], m[1] - 2.0, m[4] + 2.0, m[5]].iter().all(|d| d.abs() < 1e-5), "{m:?}");
         // spun in 3D: a drag right turns its front (toward the viewer) to the right
         p.reset();
-        assert!(p.spin(7, [40.0 * std::f32::consts::FRAC_PI_2, 0.0]));
+        assert!(p.spin(7, [40.0 * std::f32::consts::FRAC_PI_2, 0.0], None, &[]));
         let owners = t_owners(&p);
         let drawn = hold(&mut p.held, &p.poses, (&views[..]).into(), owners);
         let m: [f32; 12] = bytemuck::pod_read_unaligned(&bytemuck::bytes_of(&drawn[0].records[1])[64..112]);
         assert!([m[8] + 1.0, m[2] - 1.0, m[5] - 1.0].iter().all(|d| d.abs() < 1e-5), "x goes to -z, z to x: {m:?}");
         p.reset();
         assert_eq!(p.bounds(7), Some([22.0, 26.0, 42.0, 38.0]));
+    }
+
+    /// A 2D view of 64 × 64 pixels, the world's [-1, 1] across it, 32 pixels a unit.
+    fn flat_view() -> Vec<f32> {
+        let mut view = vec![0.0_f32; crate::render::VIEW_LENGTH];
+        for at in [0, 16] {
+            for i in 0..4 {
+                view[at + i * 5] = 1.0;
+            }
+        }
+        view[32..36].copy_from_slice(&[64.0, 64.0, 32.0, 1.0]);
+        view[42] = 1.0;
+        view
+    }
+
+    const I: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+
+    /// A box of points half `x` by `y` units across, as a points upload's vertices.
+    fn corners(x: f32, y: f32) -> Vec<u8> {
+        bytemuck::cast_slice(&[[-x, -y, 0.0, 0.0], [x, -y, 0.0, 0.0], [x, y, 0.0, 0.0], [-x, y, 0.0, 0.0]]).to_vec()
+    }
+
+    /// A projector holding the frame of `w`'s take (objects posed, nothing drawn on a GPU).
+    fn holding(w: &mut Writer) -> Projector {
+        w.close(false);
+        let mut p = Projector::default();
+        p.feed(&w.drain()).unwrap();
+        let t = p.shown.as_mut().unwrap();
+        let views = t.views(At::Line(0)).unwrap();
+        p.seen = Some((views[0].view.clone(), 0));
+        let owners = t.shots[0].owners.clone();
+        hold(&mut p.held, &p.poses, (&views[..]).into(), owners);
+        p
+    }
+
+    /// A pivot is what the object turns and scales about; its followers take its pose; a turn
+    /// about a world axis goes on top of the pose.
+    #[test]
+    fn objects_turn_about_a_pivot_with_their_followers() {
+        let mut w = Writer::default();
+        w.start(64, 64, 30.0);
+        w.points(1, &corners(0.25, 0.125)); // object 7: pixels 24..40 across, 28..36 down
+        w.points(2, &corners(0.0625, 0.0625)); // object 8, its follower: 30..34 both ways
+        w.owners(&[[0, 1, 7], [1, 1, 8]]);
+        w.frame(bytemuck::cast_slice(&flat_view()), &[placed(1, I), placed(2, I)].concat(), 1, &[]);
+        let mut p = holding(&mut w);
+        let near = |b: Option<[f32; 4]>, want: [f32; 4]| b.is_some_and(|b| b.iter().zip(want).all(|(x, y)| (x - y).abs() < 1e-3));
+        // a quarter clockwise about its left edge's middle: it hangs down from (24, 32)
+        assert!(p.pose(7, [0.0, 0.0], std::f32::consts::FRAC_PI_2, 1.0, Some([-0.25, 0.0, 0.0]), &[8]));
+        assert!(near(p.bounds(7), [18.0, 30.0, 30.0, 50.0]), "{:?}", p.bounds(7));
+        // the follower went round the same pivot: from (32, 32) to (24, 40)
+        assert!(near(p.bounds(8), [20.0, 36.0, 28.0, 44.0]), "{:?}", p.bounds(8));
+        // a quarter about the world's z (counterclockwise) through the pivot, as posed: level again
+        assert!(p.turn(7, [0.0, 0.0, 1.0], std::f32::consts::FRAC_PI_2, Some([-0.25, 0.0, 0.0]), &[8]));
+        assert!(near(p.bounds(7), [22.0, 26.0, 42.0, 38.0]), "{:?}", p.bounds(7));
+        assert!(near(p.bounds(8), [28.0, 28.0, 36.0, 36.0]), "{:?}", p.bounds(8));
+        p.reset();
+        assert!(p.turn(7, [0.0, 0.0, 1.0], std::f32::consts::FRAC_PI_2, None, &[]));
+        assert!(near(p.bounds(7), [26.0, 22.0, 38.0, 42.0]), "about its centre: {:?}", p.bounds(7));
+    }
+
+    /// A stop is a frame outside the film's time: shown instead of the film's frame once asked
+    /// for, its object listed while the shot it stands for is drawn; a pixel maps to the scene
+    /// and back.
+    #[test]
+    fn stops_stand_for_their_frame_and_pixels_map_to_the_scene() {
+        let mut w = Writer::default();
+        w.start(64, 64, 30.0);
+        let view = flat_view();
+        w.points(1, &corners(0.25, 0.125));
+        w.points(2, &corners(0.5, 0.125));
+        w.frame(bytemuck::cast_slice(&view), &placed(1, I), 1, &[]);
+        w.frame(bytemuck::cast_slice(&view), &[], 1, &[]);
+        w.stop(9, 0, 0, bytemuck::cast_slice(&view), &placed(1, I));
+        w.stop(9, 1, 0, bytemuck::cast_slice(&view), &placed(2, I));
+        let mut p = holding(&mut w);
+        assert_eq!(p.stopped(), [9]);
+        let t = p.shown.as_mut().unwrap();
+        let wide = t.views(At::Stop(9, 1)).unwrap();
+        assert_eq!(bytemuck::bytes_of(&wide[0].records[0])[..8], 2u64.to_le_bytes());
+        assert!(!p.stop(Some((9, 2))), "no such stop");
+        assert!(p.stop(Some((9, 1))));
+        assert_eq!(Projector::at(p.stop, p.shown.as_ref().unwrap(), 0.0), Some(At::Stop(9, 1)));
+        p.reset();
+        assert_eq!(Projector::at(p.stop, p.shown.as_ref().unwrap(), 0.0), Some(At::Line(0)));
+        p.seen = Some((view, 1));
+        assert!(p.stopped().is_empty(), "the second shot has none");
+        let s = p.to_scene(40.0, 24.0, 0.0).unwrap();
+        assert!((s[0] - 0.25).abs() < 1e-5 && (s[1] - 0.25).abs() < 1e-5 && s[2] == 0.0, "{s:?}");
+        assert_eq!(p.to_pixels([0.25, 0.25, 0.0]), Some([40.0, 24.0]));
     }
 
     /// The stream is read whole however it is cut: notes come with the number of the take they

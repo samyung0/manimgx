@@ -2945,20 +2945,45 @@ pub(crate) fn turned(centre: [f32; 3], axis: [f32; 3], angle: f32) -> Mat34 {
     std::array::from_fn(|i| [r[i][0], r[i][1], r[i][2], centre[i] - dot(r[i], centre)])
 }
 
+/// The placement that leaves the world as it is.
+#[cfg(feature = "player")]
+pub(crate) const IDENTITY: Mat34 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+
 /// Placement `a` after `b`.
 #[cfg(feature = "player")]
 pub(crate) fn after(a: &Mat34, b: &Mat34) -> Mat34 {
     std::array::from_fn(|r| std::array::from_fn(|c| a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c] + if c == 3 { a[r][3] } else { 0.0 }))
 }
 
-/// A 3D view as its viewer turns and zooms it on top of the scene's camera: the camera taken
-/// `yaw` radians round the world's up (z) and `pitch` radians round its own right, about its
-/// focus (the scene camera's frame center: `focal distance` in front of its eye), and `zoom`
-/// times closer in. Only the camera moves: the world, its lights and what is fixed in the frame
-/// (the overlay) stay. Its projection sees a turned world; where it sees from (`toward`, the
-/// eye) turns with it, as the lights see it go round. A 2D view is left as it is.
+/// A viewer's hold on a 3D view's camera, on top of the scene's: `yaw` radians round the world's
+/// up (z) and `pitch` round its own right, `zoom` times closer, and the scene seen turned by
+/// `turn` (a rotation, no translation) about the camera's focus first.
 #[cfg(feature = "player")]
-pub(crate) fn orbited(view: &mut [f32], yaw: f32, pitch: f32, zoom: f32) {
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) struct Orbit {
+    pub(crate) yaw: f32,
+    pub(crate) pitch: f32,
+    pub(crate) zoom: f32,
+    pub(crate) turn: Mat34,
+}
+
+#[cfg(feature = "player")]
+impl Default for Orbit {
+    fn default() -> Self {
+        Self { yaw: 0.0, pitch: 0.0, zoom: 1.0, turn: IDENTITY }
+    }
+}
+
+/// A 3D view as its viewer turns and zooms it on top of the scene's camera (`Orbit`): the scene
+/// turned by `turn` about the camera's focus (the scene camera's frame center: `focal distance`
+/// in front of its eye), then the camera taken `yaw` radians round the world's up (z) and
+/// `pitch` radians round its own right, about that focus, and `zoom` times closer in. Only the
+/// camera moves: the world, its lights and what is fixed in the frame (the overlay) stay. Its
+/// projection sees a turned world; where it sees from (`toward`, the eye) turns with it, as the
+/// lights see it go round. A 2D view is left as it is.
+#[cfg(feature = "player")]
+pub(crate) fn orbited(view: &mut [f32], o: &Orbit) {
+    let Orbit { yaw, pitch, zoom, turn } = *o;
     if view.len() < VIEW_LENGTH || view[39] < 0.5 {
         return;
     }
@@ -2971,7 +2996,8 @@ pub(crate) fn orbited(view: &mut [f32], yaw: f32, pitch: f32, zoom: f32) {
     let focus = sub(eye, toward.map(|x| x / norm(w)));
     let right = [p[0][0], p[0][1], p[0][2]].map(|x| x / norm([p[0][0], p[0][1], p[0][2]]));
     // the world turned the other way: yaw round up, then pitch round the camera's right
-    let world = after(&turned(focus, right, -pitch), &turned(focus, [0.0, 0.0, 1.0], -yaw));
+    let about = |r: &Mat34| -> Mat34 { std::array::from_fn(|i| [r[i][0], r[i][1], r[i][2], focus[i] - dot([r[i][0], r[i][1], r[i][2]], focus)]) };
+    let world = after(&after(&turned(focus, right, -pitch), &turned(focus, [0.0, 0.0, 1.0], -yaw)), &about(&turn));
     let m4: Mat4 = [world[0], world[1], world[2], [0.0, 0.0, 0.0, 1.0]];
     p = [0, 1, 2, 3].map(|r| [0, 1, 2, 3].map(|c| (0..4).map(|k| p[r][k] * m4[k][c]).sum::<f32>()));
     for r in 0..2 {
@@ -2992,6 +3018,29 @@ pub(crate) fn orbited(view: &mut [f32], yaw: f32, pitch: f32, zoom: f32) {
 
 #[cfg(feature = "player")]
 impl Camera {
+    /// Where pixel `px` of the view (rows down) is on the scene's plane at height `z`: the point
+    /// there under it. None: the plane is edge on, or behind the camera.
+    pub(crate) fn to_scene(&self, px: [f32; 2], z: f32) -> Option<[f32; 3]> {
+        let p = self.projection.map(|r| r.map(f64::from));
+        let ndc = [f64::from(px[0] / self.size[0]) * 2.0 - 1.0, 1.0 - f64::from(px[1] / self.size[1]) * 2.0];
+        // rows x and y of the projection less ndc times row w: each zero at the point
+        let [a, b] = [0, 1].map(|r| [0, 1, 2, 3].map(|c| p[r][c] - ndc[r] * p[3][c]));
+        let det = a[0] * b[1] - a[1] * b[0];
+        if det.abs() < 1e-12 {
+            return None;
+        }
+        let (ca, cb) = (a[2] * f64::from(z) + a[3], b[2] * f64::from(z) + b[3]);
+        let point = [(-ca * b[1] + cb * a[1]) / det, (-a[0] * cb + b[0] * ca) / det, f64::from(z)];
+        let w = p[3][0] * point[0] + p[3][1] * point[1] + p[3][2] * point[2] + p[3][3];
+        (w > 1e-9).then(|| point.map(|x| x as f32))
+    }
+
+    /// Where point `p` of the scene shows on the view: pixels (rows down). None: behind it.
+    pub(crate) fn to_pixels(&self, p: [f32; 3]) -> Option<[f32; 2]> {
+        let q = project(&self.projection, p);
+        (q[3] > 1e-9).then(|| [(q[0] / q[3] * 0.5 + 0.5) * self.size[0], (0.5 - q[1] / q[3] * 0.5) * self.size[1]])
+    }
+
     /// Its right and up on the screen, and toward its viewer, as world directions.
     pub(crate) fn axes(&self) -> [[f32; 3]; 3] {
         let unit = |v: [f32; 3]| v.map(|x| x / dot(v, v).sqrt().max(1e-12));
@@ -3256,10 +3305,10 @@ mod orbit_contract {
     fn an_orbit_turns_the_camera_about_its_focus() {
         let before = view();
         let mut same = before.clone();
-        orbited(&mut same, 0.0, 0.0, 1.0);
+        orbited(&mut same, &Orbit::default());
         assert!(same.iter().zip(&before).all(|(a, b)| (a - b).abs() < 1e-6));
         let mut v = before.clone();
-        orbited(&mut v, 0.7, 0.3, 1.0);
+        orbited(&mut v, &Orbit { yaw: 0.7, pitch: 0.3, ..Orbit::default() });
         let focus = [1.0, 2.0, 0.0];
         assert!(ndc(&v, focus).iter().all(|x| x.abs() < 1e-5));
         let (toward, eye) = ([v[40], v[41], v[42]], [v[VIEW_LIGHTING], v[VIEW_LIGHTING + 1], v[VIEW_LIGHTING + 2]]);
@@ -3267,8 +3316,23 @@ mod orbit_contract {
         assert!((0..3).all(|i| (eye[i] - focus[i] - 10.0 * toward[i]).abs() < 1e-4), "{eye:?}");
         assert_eq!(v[16..32], before[16..32]);
         let mut zoomed = v.clone();
-        orbited(&mut zoomed, 0.0, 0.0, 2.0);
+        orbited(&mut zoomed, &Orbit { zoom: 2.0, ..Orbit::default() });
         let (a, b) = (ndc(&v, [2.0, 2.5, 0.5]), ndc(&zoomed, [2.0, 2.5, 0.5]));
         assert!((b[0] - 2.0 * a[0]).abs() < 1e-5 && (b[1] - 2.0 * a[1]).abs() < 1e-5);
+    }
+
+    /// The scene turned about the world's up through the focus is the camera's yaw the other way;
+    /// a pixel goes to the scene's plane under it and back.
+    #[test]
+    fn a_turned_view_and_its_pixels_in_the_scene() {
+        let (mut turned_view, mut yawed) = (view(), view());
+        orbited(&mut turned_view, &Orbit { turn: turned([0.0; 3], [0.0, 0.0, 1.0], 0.4), ..Orbit::default() });
+        orbited(&mut yawed, &Orbit { yaw: -0.4, ..Orbit::default() });
+        assert!(turned_view.iter().zip(&yawed).all(|(a, b)| (a - b).abs() < 1e-5));
+        let camera = Camera::new(&yawed);
+        let p = camera.to_scene([300.0, 500.0], 0.5).unwrap();
+        assert!((p[2] - 0.5).abs() < 1e-6);
+        let back = camera.to_pixels(p).unwrap();
+        assert!((back[0] - 300.0).abs() < 1e-2 && (back[1] - 500.0).abs() < 1e-2, "{back:?}");
     }
 }
