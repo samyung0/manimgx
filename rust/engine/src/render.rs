@@ -2810,6 +2810,118 @@ impl Player {
     }
 }
 
+// ── a viewer's hold on the director's interactive objects (the player's `pick`, `bounds`, `pose`) ──
+
+#[cfg(feature = "player")]
+impl Record {
+    /// It placed again by `t` (a placement of the world): both terms' shapes, and its gradient's
+    /// axis (term 2 carries no translation).
+    pub(crate) fn posed(&self, t: &Mat34) -> Record {
+        let linear = |m: &Mat34, translate: bool| -> Mat34 {
+            [0, 1, 2].map(|r| [0, 1, 2, 3].map(|c| t[r][0] * m[0][c] + t[r][1] * m[1][c] + t[r][2] * m[2][c] + if c == 3 && translate { t[r][3] } else { 0.0 }))
+        };
+        let mut out = *self;
+        (out.m1, out.m2) = (linear(&self.m1, true), linear(&self.m2, false));
+        for g in [&mut out.gradient_a, &mut out.gradient_b] {
+            let p = affine(t, [g[0], g[1], g[2]]);
+            g[..3].copy_from_slice(&p);
+        }
+        out
+    }
+
+    /// Whether it is fixed in the frame (seen through the frame, not the camera).
+    pub(crate) fn overlay(&self) -> bool {
+        self.flags & OVERLAY != 0
+    }
+}
+
+#[cfg(feature = "player")]
+impl Store {
+    /// The box around records in the world (None: a shape it doesn't hold).
+    pub(crate) fn world_bounds(&self, records: &[Record]) -> Option<Box3> {
+        records.iter().try_fold(None, |b, r| self.world_box(r).ok().map(|w| Some(union(b, w)))).flatten()
+    }
+
+    /// Where a record shows on a view, for a viewer's pointer: its shape's box, its eight corners
+    /// in pixels (rows from the top; a morph's, its terms' boxes added in the world), and how far
+    /// its stroke or points reach past them, pixels. None: it can't be placed (behind the camera,
+    /// a shape it doesn't hold).
+    pub(crate) fn outline(&self, camera: &Camera, r: &Record) -> Option<([[f32; 2]; 8], f32)> {
+        let eye = camera.eye(r);
+        let (m, [lo, hi]) = if r.key2 == 0 {
+            let s = self.shapes.get(&r.key1)?;
+            (compose(&eye, &r.m1, true), [s.lo, s.hi])
+        } else {
+            (eye, self.world_box(r).ok()?)
+        };
+        let mut corners = [[0.0; 2]; 8];
+        for (k, corner) in corners.iter_mut().enumerate() {
+            let q = project(&m, [0, 1, 2].map(|i| if k >> i & 1 == 0 { lo[i] } else { hi[i] }));
+            if q[3] <= 1e-6 {
+                return None;
+            }
+            let px = camera.pixels(q);
+            *corner = [px[0], camera.size[1] - px[1]];
+        }
+        let reach = (r.params[2].max(r.params[3]) + r.gradient_a[3]) * camera.unit / 2.0 + 2.0;
+        Some((corners, reach))
+    }
+}
+
+#[cfg(feature = "player")]
+impl Camera {
+    /// A viewer's pose of an object as a placement of the world (see `Record::posed`): moved by
+    /// `by` pixels on the view (rows down), turned by `angle` radians (clockwise on the screen)
+    /// and scaled by `scale` about `centre`, in the picture's plane through the centre. In 3D it
+    /// turns about the line of sight. `overlay`: the object is fixed in the frame. None: the
+    /// centre is behind the camera.
+    pub(crate) fn pose(&self, overlay: bool, centre: [f32; 3], by: [f32; 2], angle: f32, scale: f32) -> Option<Mat34> {
+        let eye = if overlay { self.eye(&Record { flags: OVERLAY, ..Zeroable::zeroed() }) } else { self.projection };
+        let seen = |p: [f32; 3]| -> Option<[f32; 2]> {
+            let q = project(&eye, p);
+            (q[3] > 1e-6).then(|| [(q[0] / q[3] * 0.5 + 0.5) * self.size[0], (0.5 - q[1] / q[3] * 0.5) * self.size[1]])
+        };
+        let along = |p: [f32; 3], w: [f32; 3], k: f32| [0, 1, 2].map(|i| p[i] + w[i] * k);
+        // the picture's plane: u and v across the view, `toward` out of it
+        let toward = if overlay { [0.0, 0.0, 1.0] } else { self.toward };
+        let toward = along([0.0; 3], toward, 1.0 / dot(toward, toward).sqrt());
+        let across = if toward[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+        let u = sub(across, along([0.0; 3], toward, dot(across, toward)));
+        let u = along([0.0; 3], u, 1.0 / dot(u, u).sqrt());
+        let v = cross(toward, u);
+        // pixels per unit along u and v at the centre (j's columns), and back
+        let c = seen(centre)?;
+        let h = 1e-2 * (1.0 + dot(centre, centre).sqrt());
+        let (du, dv) = (seen(along(centre, u, h))?, seen(along(centre, v, h))?);
+        let j = [[(du[0] - c[0]) / h, (dv[0] - c[0]) / h], [(du[1] - c[1]) / h, (dv[1] - c[1]) / h]];
+        let det = j[0][0] * j[1][1] - j[0][1] * j[1][0];
+        if det.abs() < 1e-12 {
+            return None;
+        }
+        let inv = [[j[1][1] / det, -j[0][1] / det], [-j[1][0] / det, j[0][0] / det]];
+        let mul = |a: [[f32; 2]; 2], b: [[f32; 2]; 2]| -> [[f32; 2]; 2] { [0, 1].map(|r| [0, 1].map(|k| a[r][0] * b[0][k] + a[r][1] * b[1][k])) };
+        let solve = |d: [f32; 2]| [inv[0][0] * d[0] + inv[0][1] * d[1], inv[1][0] * d[0] + inv[1][1] * d[1]];
+        // the move on the plane, refined where perspective bends it
+        let mut ab = solve(by);
+        for _ in 0..3 {
+            let p = seen(along(along(centre, u, ab[0]), v, ab[1]))?;
+            let fix = solve([by[0] - (p[0] - c[0]), by[1] - (p[1] - c[1])]);
+            ab = [ab[0] + fix[0], ab[1] + fix[1]];
+        }
+        // the turn and scale as the screen has them (rows down), on the plane: j⁻¹ s j
+        let (sin, cos) = angle.sin_cos();
+        let m = mul(inv, mul([[scale * cos, -scale * sin], [scale * sin, scale * cos]], j));
+        let l: [[f32; 3]; 3] = std::array::from_fn(|r| {
+            std::array::from_fn(|k| {
+                let (a, b) = ([u[r], v[r]], [u[k], v[k]]);
+                a[0] * (m[0][0] * b[0] + m[0][1] * b[1]) + a[1] * (m[1][0] * b[0] + m[1][1] * b[1]) + scale * toward[r] * toward[k]
+            })
+        });
+        let to = along(along(centre, u, ab[0]), v, ab[1]);
+        Some(std::array::from_fn(|r| [l[r][0], l[r][1], l[r][2], to[r] - dot(l[r], centre)]))
+    }
+}
+
 /// The lists' count, as read back after a frame's pixels.
 pub(crate) const COUNT_BYTES: u64 = 4;
 

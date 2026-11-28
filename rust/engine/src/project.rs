@@ -7,13 +7,17 @@
 //! moment shown, or ends: an edit never blanks the picture, nor loses the place. A take whose
 //! scene failed replaces it only if it got there.
 //!
+//! A viewer may hold the director's interactive objects (`OWNERS`, see `take`): find one under the
+//! pointer (`pick`), outline it (`bounds`) and pose it (`pose`: moved, turned, scaled), drawn so
+//! until the poses are let go (`reset`).
+//!
 //! It is the player's (see `player`): in a window and on a page's canvas alike.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::pack::{self, Kind};
-use crate::render::{Frame, Gpu, Player};
+use crate::render::{Camera, Frame, Gpu, Mat34, Player, Record};
 use crate::take::{self, Fields};
 
 /// Bytes of shapes, brushes and textures a take's player holds: past it, what was drawn longest
@@ -49,13 +53,19 @@ fn bytes(blob: &Blob) -> std::borrow::Cow<'_, [u8]> {
     (&blob[..]).into()
 }
 
+/// The records of a frame that make the director's interactive objects: runs of them (first
+/// record, records, object id), in the order they are drawn.
+type Owners = Arc<[[u32; 3]]>;
+
 /// A distinct frame of a take: shown from frame `first` until the next one's; its view and
-/// records array, and its cameras' (key, width, height, view, records array).
+/// records array, its cameras' (key, width, height, view, records array), and its interactive
+/// objects' records.
 struct Shot {
     first: u32,
     view: Vec<u8>,
     records: u64,
     cameras: Vec<(u64, u32, u32, Vec<u8>, u64)>,
+    owners: Owners,
 }
 
 /// A take's arrays as sent: coded, all kept (they are the take), each decoded when a frame needs
@@ -191,6 +201,7 @@ pub(crate) struct Take {
     pack: Pack,
     recipes: HashMap<u64, Recipe>,
     shots: Vec<Shot>,
+    owners: Owners, // the interactive objects' records in the frames now coming (OWNERS)
     used: HashMap<u64, u64>, // a key the player holds → the draw that last drew it
     draws: u64,
     pub(crate) frames: u32,
@@ -319,6 +330,8 @@ pub(crate) struct Projector {
     takes: u32,                      // takes begun
     pending: Vec<u8>,                // the start of a message still arriving
     count: Count,
+    poses: HashMap<u32, Mat34>,      // the viewer's, by object: placements of the world
+    held: Option<(Frame, Owners)>,   // the frame last drawn, unposed, if it has interactive objects
 }
 
 impl Projector {
@@ -358,7 +371,7 @@ impl Projector {
             let (width, height, fps) = (f.u32()?, f.u32()?, f.f64()?);
             if width == 0 || height == 0 || !fps.is_finite() || fps <= 0.0 { return Err("a take needs positive dimensions and a finite positive frame rate".into()); }
             self.takes += 1;
-            let fresh = Take { number: self.takes, size: (width, height), player: Player::new(width, height, 4), pack: Pack::default(), recipes: HashMap::new(), shots: Vec::new(), used: HashMap::new(), draws: 0, frames: 0, fps, ended: false, failed: false };
+            let fresh = Take { number: self.takes, size: (width, height), player: Player::new(width, height, 4), pack: Pack::default(), recipes: HashMap::new(), shots: Vec::new(), owners: Owners::default(), used: HashMap::new(), draws: 0, frames: 0, fps, ended: false, failed: false };
             // the first take is shown at once; a later one comes in beside it
             match self.shown {
                 None => self.shown = Some(fresh),
@@ -399,6 +412,11 @@ impl Projector {
                 }
                 return Ok(());
             }
+            take::OWNERS => {
+                let runs: Vec<[u32; 3]> = (0..f.u32()?).map(|_| Ok([f.u32()?, f.u32()?, f.u32()?])).collect::<Result<_, String>>()?;
+                t.owners = runs.into();
+                return Ok(());
+            }
             take::FRAME => {
                 let (repeat, view, records) = (f.u32()?, f.string()?.to_vec(), f.u64()?);
                 if repeat == 0 { return Err("a recorded frame needs a positive repeat count".into()); }
@@ -407,7 +425,7 @@ impl Projector {
                 for _ in 0..f.u32()? {
                     cameras.push((f.u64()?, f.u32()?, f.u32()?, f.string()?.to_vec(), f.u64()?));
                 }
-                t.shots.push(Shot { first: t.frames, view, records, cameras });
+                t.shots.push(Shot { first: t.frames, view, records, cameras, owners: t.owners.clone() });
                 t.frames = frames;
                 return Ok(());
             }
@@ -448,7 +466,8 @@ impl Projector {
             (t.player.width, t.player.height, t.player.targets) = (size.0, size.1, None);
         }
         let views = t.views(at)?;
-        let views = resized(&views, t.size, size);
+        let owners = t.shots[at].owners.clone();
+        let views = hold(&mut self.held, &self.poses, resized(&views, t.size, size), owners);
         let (mut encoder, _, composited) = t.player.encode(gpu, &views)?;
         self.drawn = Some((t.number, at, size));
         // the count is read for one frame at a time: the next is checked once it is in
@@ -493,6 +512,126 @@ impl Projector {
         }
         Ok(Settled::Nothing)
     }
+}
+
+/// A shot's views as drawn: its interactive objects' records posed as the viewer holds them,
+/// the frame kept as it was (`held`) for the viewer's pointer.
+fn hold<'a>(held: &mut Option<(Frame, Owners)>, poses: &HashMap<u32, Mat34>, mut views: std::borrow::Cow<'a, [Frame]>, owners: Owners) -> std::borrow::Cow<'a, [Frame]> {
+    *held = None;
+    if owners.is_empty() {
+        return views;
+    }
+    let frame = views.last().expect("a shot's frame").clone();
+    if !poses.is_empty() {
+        let records = &mut views.to_mut().last_mut().expect("a shot's frame").records;
+        for (record, id) in runs(&owners, records.len()) {
+            if let Some(t) = poses.get(&id) {
+                records[record] = records[record].posed(t);
+            }
+        }
+    }
+    *held = Some((frame, owners));
+    views
+}
+
+/// Each record of `owners`' runs that a frame of `n` records has, with its object.
+fn runs(owners: &[[u32; 3]], n: usize) -> impl Iterator<Item = (usize, u32)> + '_ {
+    owners.iter().flat_map(move |&[first, count, id]| (first as usize..(first as usize + count as usize).min(n)).map(move |k| (k, id)))
+}
+
+impl Projector {
+    /// The interactive objects in the frame last drawn, in the order they are drawn.
+    pub(crate) fn objects(&self) -> Vec<u32> {
+        let mut ids = Vec::new();
+        for &[_, _, id] in self.held.as_ref().map_or(&[][..], |(_, owners)| &owners[..]) {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        ids
+    }
+
+    /// Object `id`'s records in the frame last drawn, as drawn (posed), and its camera.
+    fn object(&self, id: u32) -> Option<(Vec<Record>, Camera, &Player)> {
+        let (frame, owners) = self.held.as_ref()?;
+        let pose = self.poses.get(&id);
+        let records: Vec<Record> = runs(owners, frame.records.len()).filter(|&(_, o)| o == id).map(|(k, _)| pose.map_or(frame.records[k], |t| frame.records[k].posed(t))).collect();
+        let player = &self.shown.as_ref()?.player;
+        (!records.is_empty()).then(|| (records, Camera::new(&frame.view), player))
+    }
+
+    /// Object `id`'s bounds in the frame last drawn, as drawn: [x0, y0, x1, y1], pixels of the
+    /// frame (rows down). Its shapes' boxes as they show, with their strokes' reach.
+    pub(crate) fn bounds(&self, id: u32) -> Option<[f32; 4]> {
+        let (records, camera, player) = self.object(id)?;
+        let mut b = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+        for r in &records {
+            let (corners, reach) = player.store.outline(&camera, r)?;
+            for [x, y] in corners {
+                b = [b[0].min(x - reach), b[1].min(y - reach), b[2].max(x + reach), b[3].max(y + reach)];
+            }
+        }
+        Some(b)
+    }
+
+    /// The topmost interactive object at (x, y), pixels of the frame last drawn (rows down): the
+    /// last drawn whose shapes' boxes, as they show, hold the point.
+    pub(crate) fn pick(&self, x: f32, y: f32) -> Option<u32> {
+        self.objects().into_iter().rev().find(|&id| {
+            self.object(id).is_some_and(|(records, camera, player)| records.iter().any(|r| player.store.outline(&camera, r).is_some_and(|(corners, reach)| within(&corners, reach, [x, y]))))
+        })
+    }
+
+    /// Pose object `id` as the viewer holds it: moved by (dx, dy) pixels of the frame last drawn,
+    /// turned by `angle` radians (clockwise) and scaled by `scale` about its centre, as it is
+    /// without a pose. Whether it is in that frame.
+    pub(crate) fn pose(&mut self, id: u32, by: [f32; 2], angle: f32, scale: f32) -> bool {
+        let Some((frame, owners)) = self.held.as_ref() else { return false };
+        let Some(player) = self.shown.as_ref().map(|t| &t.player) else { return false };
+        let records: Vec<Record> = runs(owners, frame.records.len()).filter(|&(_, o)| o == id).map(|(k, _)| frame.records[k]).collect();
+        let Some([lo, hi]) = player.store.world_bounds(&records) else { return false };
+        let centre = [0, 1, 2].map(|i| (lo[i] + hi[i]) / 2.0);
+        let Some(t) = Camera::new(&frame.view).pose(records[0].overlay(), centre, by, angle, scale) else { return false };
+        self.poses.insert(id, t);
+        self.drawn = None;
+        true
+    }
+
+    /// Let every pose go.
+    pub(crate) fn reset(&mut self) {
+        if !self.poses.is_empty() {
+            self.poses.clear();
+            self.drawn = None;
+        }
+    }
+}
+
+/// Whether `p` is within `reach` of the convex hull of `corners`.
+fn within(corners: &[[f32; 2]], reach: f32, p: [f32; 2]) -> bool {
+    // the hull, counter-clockwise (rows down: as the screen shows it, clockwise), by Andrew's walk
+    let mut points = corners.to_vec();
+    points.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let turn = |o: [f32; 2], a: [f32; 2], b: [f32; 2]| (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+    let mut hull: Vec<[f32; 2]> = Vec::new();
+    for pass in [points.clone(), points.into_iter().rev().collect()] {
+        let start = hull.len();
+        for q in pass {
+            while hull.len() >= start + 2 && turn(hull[hull.len() - 2], hull[hull.len() - 1], q) <= 0.0 {
+                hull.pop();
+            }
+            hull.push(q);
+        }
+        hull.pop();
+    }
+    if hull.len() < 3 {
+        // a point or a line: within reach of its segment
+        let (a, b) = (hull.first().copied().unwrap_or(p), hull.last().copied().unwrap_or(p));
+        let (d, w) = ([b[0] - a[0], b[1] - a[1]], [p[0] - a[0], p[1] - a[1]]);
+        let t = ((w[0] * d[0] + w[1] * d[1]) / (d[0] * d[0] + d[1] * d[1]).max(1e-12)).clamp(0.0, 1.0);
+        return (w[0] - t * d[0]).hypot(w[1] - t * d[1]) <= reach;
+    }
+    // inside every edge, or past none by more than reach
+    hull.iter().zip(hull.iter().cycle().skip(1)).all(|(&a, &b)| turn(a, b, p) / (b[0] - a[0]).hypot(b[1] - a[1]).max(1e-12) >= -reach)
 }
 
 /// The largest size of a take's proportions (`own`) that fits `into` (a texture's most, 8192).
@@ -625,6 +764,63 @@ mod tests {
         p.feed(&take(20, Some(true))).unwrap();
         assert_eq!(p.show(0.5), 3);
         assert_eq!(shown(&p), Some((3, 20, true)));
+    }
+
+    /// A record of points (key) placed by `m1`, as the take carries it.
+    fn placed(key: u64, m1: [f32; 12]) -> Vec<u8> {
+        let mut r = vec![0u8; take::RECORD];
+        r[..8].copy_from_slice(&key.to_le_bytes());
+        r[64..112].copy_from_slice(bytemuck::cast_slice(&m1));
+        r
+    }
+
+    /// OWNERS name the records of the frames after them; the viewer finds an object by its
+    /// shapes as they show, outlines it, and poses it: its records, and only its, placed again.
+    #[test]
+    fn interactive_objects_are_picked_outlined_and_posed() {
+        const I: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let mut w = Writer::default();
+        w.start(64, 64, 30.0);
+        // a 2D view of 64 × 64 pixels, the world's [-1, 1] across it, 32 pixels a unit
+        let mut view = vec![0.0_f32; crate::render::VIEW_LENGTH];
+        for at in [0, 16] {
+            for i in 0..4 {
+                view[at + i * 5] = 1.0;
+            }
+        }
+        view[32..36].copy_from_slice(&[64.0, 64.0, 32.0, 1.0]);
+        view[42] = 1.0;
+        let corners = |x: f32, y: f32| -> Vec<u8> { bytemuck::cast_slice(&[[-x, -y, 0.0, 0.0], [x, -y, 0.0, 0.0], [x, y, 0.0, 0.0], [-x, y, 0.0, 0.0]]).to_vec() };
+        w.points(1, &corners(0.25, 0.125)); // object 7: pixels 24..40 across, 28..36 down
+        w.points(2, &corners(0.9, 0.9));
+        w.owners(&[[1, 1, 7]]);
+        w.frame(bytemuck::cast_slice(&view), &[placed(2, I), placed(1, I)].concat(), 1, &[]);
+        w.close(false);
+        let mut p = Projector::default();
+        p.feed(&w.drain()).unwrap();
+        let t = p.shown.as_mut().unwrap();
+        assert_eq!(&t.shots[0].owners[..], [[1, 1, 7]]);
+        let views = t.views(0).unwrap();
+        let owners = t.shots[0].owners.clone();
+        hold(&mut p.held, &p.poses, (&views[..]).into(), owners.clone());
+        assert_eq!(p.objects(), [7]);
+        assert_eq!(p.bounds(7), Some([22.0, 26.0, 42.0, 38.0]), "its box, and 2 pixels of reach");
+        assert_eq!((p.pick(32.0, 32.0), p.pick(32.0, 20.0), p.pick(3.0, 3.0)), (Some(7), None, None));
+        // moved 10 right and 5 up; then turned a quarter clockwise and doubled
+        assert!(p.pose(7, [10.0, -5.0], 0.0, 1.0));
+        assert_eq!(p.bounds(7), Some([32.0, 21.0, 52.0, 33.0]));
+        assert!(p.pose(7, [0.0, 0.0], std::f32::consts::FRAC_PI_2, 2.0));
+        let b = p.bounds(7).unwrap();
+        assert!([b[0] - 22.0, b[1] - 14.0, b[2] - 42.0, b[3] - 50.0].iter().all(|d| d.abs() < 1e-3), "{b:?}");
+        assert_eq!(p.pick(32.0, 18.0), Some(7));
+        let drawn = hold(&mut p.held, &p.poses, (&views[..]).into(), owners);
+        let m1 = |k: usize| -> [f32; 12] { bytemuck::pod_read_unaligned(&bytemuck::bytes_of(&drawn[0].records[k])[64..112]) };
+        assert_eq!(m1(0), I, "the other record is as it was");
+        // clockwise on the screen (rows down) is clockwise in the world: x goes to -y, doubled
+        let m = m1(1);
+        assert!([m[0], m[1] - 2.0, m[4] + 2.0, m[5]].iter().all(|d| d.abs() < 1e-5), "{m:?}");
+        p.reset();
+        assert_eq!(p.bounds(7), Some([22.0, 26.0, 42.0, 38.0]));
     }
 
     /// The stream is read whole however it is cut: notes come with the number of the take they

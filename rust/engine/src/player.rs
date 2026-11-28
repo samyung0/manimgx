@@ -10,7 +10,8 @@
 //! page lets the rest go by (a scroll, its own keys).
 //!
 //! Its director's notes (JSON, see `Film`) give it the plays (its chapters), the sections, the
-//! captions; between takes, the file's scenes and the scene's error.
+//! captions, the objects its viewer may hold (move, turn, scale: see `project`); between takes,
+//! the file's scenes and the scene's error.
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -93,6 +94,7 @@ struct Said {
     play: Option<Play>,
     section: Option<Section>,
     captions: Option<Vec<Caption>>,
+    objects: Option<Vec<Object>>,
 }
 
 #[derive(Deserialize)]
@@ -116,6 +118,21 @@ struct Section {
     start: f64,
 }
 
+/// An object its viewer may hold: its id (the take's OWNERS name its records by it), its label,
+/// and what may be done to it.
+#[derive(Deserialize, Clone)]
+pub(crate) struct Object {
+    pub(crate) id: u32,
+    #[serde(default)]
+    pub(crate) label: String,
+    #[serde(default, rename = "move")]
+    pub(crate) moves: bool,
+    #[serde(default)]
+    pub(crate) rotate: bool,
+    #[serde(default)]
+    pub(crate) scale: bool,
+}
+
 #[derive(Deserialize)]
 struct Caption {
     start: f64,
@@ -123,12 +140,14 @@ struct Caption {
     text: String,
 }
 
-/// What the director has said of a take: its plays, sections and captions, its sound.
+/// What the director has said of a take: its plays, sections and captions, its interactive
+/// objects, its sound.
 #[derive(Default)]
 struct Notes {
     plays: Vec<Play>,
     sections: Vec<Section>,
     captions: Vec<Caption>,
+    objects: Vec<Object>,
     sound: Option<Vec<u8>>,
 }
 
@@ -163,6 +182,8 @@ impl Notes {
             self.sections.push(section);
         } else if let Some(captions) = said.captions {
             self.captions = captions;
+        } else if let Some(objects) = said.objects {
+            self.objects = objects;
         }
     }
 }
@@ -437,6 +458,7 @@ pub(crate) struct Player {
     captions: bool,
     fullscreen: bool,
     mac: bool,
+    face: bool,              // its own controls show (a page may draw its own instead)
     hidden: bool,            // it takes no picture: drawn again once it shows
     counting: bool,          // the frame drawn last has its see-through count coming back
     due: bool,               // to be drawn
@@ -467,6 +489,7 @@ impl Player {
             captions: false,
             fullscreen: false,
             mac: options.mac,
+            face: true,
             hidden: false,
             counting: false,
             due: true,
@@ -867,7 +890,7 @@ impl Player {
             duration: self.duration(),
             made: self.made(),
             playing: self.clock.playing(),
-            controls: self.shows_controls(),
+            controls: self.face && self.shows_controls(),
             chapters: self.chapters(),
             hover: match self.pointer {
                 Pointer::Over(Some(Control::Timeline)) => Some(self.along(self.cursor.0)),
@@ -880,10 +903,10 @@ impl Player {
             sound: notes.and_then(|n| n.sound.as_ref()).map(|_| self.sound.muted),
             scenes: self.scenes.len() > 1,
             fullscreen: self.fullscreen,
-            flash: self.flash.as_ref().filter(|(_, at)| at.elapsed() < FLASH).map(|(what, _)| what.clone()),
+            flash: self.flash.as_ref().filter(|(_, at)| self.face && at.elapsed() < FLASH).map(|(what, _)| what.clone()),
             status,
             error: self.error.clone(),
-            help: self.help,
+            help: self.face && self.help,
             mac: self.mac,
         }
     }
@@ -969,10 +992,7 @@ impl Player {
             })??;
         }
         self.change = self.next_change();
-        let place = film.map_or([0.0; 4], |(w, h)| {
-            let (x, y) = ((size.0 - w) / 2, (size.1 - h) / 2);
-            [x as f32, y as f32, (x + w) as f32, (y + h) as f32]
-        });
+        let place = self.place().unwrap_or([0.0; 4]);
         let film = self.takes.shown.as_ref().and_then(|t| t.player.targets.as_ref()).map(|t| &t.frame.color);
         let face = over.then(|| self.chrome.player.targets.as_ref().map(|t| &t.frame.color)).flatten();
         let screen = &mut self.screen;
@@ -982,6 +1002,60 @@ impl Player {
             Presented::Again => self.due = true,
         }
         Ok(())
+    }
+}
+
+// ── its viewer's hold on the interactive objects (see `project`), in the screen's pixels ──
+impl Player {
+    /// Where the film is on the screen: pixels, x0, y0, x1, y1 (none before its first take).
+    fn place(&self) -> Option<[f32; 4]> {
+        let size = self.screen.size();
+        let (w, h) = project::fit(self.takes.shown.as_ref()?.size, size);
+        let (x, y) = ((size.0 - w) / 2, (size.1 - h) / 2);
+        Some([x as f32, y as f32, (x + w) as f32, (y + h) as f32])
+    }
+
+    /// The director's interactive objects in the frame drawn last.
+    #[cfg(feature = "web")]
+    pub(crate) fn objects(&self) -> Vec<Object> {
+        let listed = self.shown_notes().map_or(&[][..], |n| &n.objects[..]);
+        self.takes.objects().into_iter().filter_map(|id| listed.iter().find(|o| o.id == id).cloned()).collect()
+    }
+
+    /// The topmost interactive object at (x, y), pixels from the screen's top left.
+    #[cfg(feature = "web")]
+    pub(crate) fn pick(&self, x: f64, y: f64) -> Option<u32> {
+        let [x0, y0, ..] = self.place()?;
+        self.takes.pick(x as f32 - x0, y as f32 - y0)
+    }
+
+    /// Object `id`'s bounds in the frame drawn last, as drawn: pixels, x0, y0, x1, y1.
+    #[cfg(feature = "web")]
+    pub(crate) fn bounds(&self, id: u32) -> Option<[f32; 4]> {
+        let [x0, y0, ..] = self.place()?;
+        self.takes.bounds(id).map(|b| [b[0] + x0, b[1] + y0, b[2] + x0, b[3] + y0])
+    }
+
+    /// Hold object `id` moved by (dx, dy) pixels, turned by `angle` radians (clockwise) and scaled
+    /// by `scale` about its centre, until `reset`. Whether it is in the frame drawn last.
+    #[cfg(feature = "web")]
+    pub(crate) fn pose(&mut self, id: u32, dx: f64, dy: f64, angle: f64, scale: f64) -> bool {
+        self.due = true;
+        self.takes.pose(id, [dx as f32, dy as f32], angle as f32, scale as f32)
+    }
+
+    /// Let every pose go.
+    #[cfg(feature = "web")]
+    pub(crate) fn reset(&mut self) {
+        self.due = true;
+        self.takes.reset();
+    }
+
+    /// Show its own controls, or not (a page drawing its own).
+    #[cfg(feature = "web")]
+    pub(crate) fn show_face(&mut self, show: bool) {
+        self.face = show;
+        self.due = true;
     }
 }
 

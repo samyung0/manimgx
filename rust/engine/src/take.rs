@@ -10,6 +10,11 @@
 //! the sections, the captions) to whoever shows the take, and SOUND the film's sound, an audio
 //! file its player plays beside the frames.
 //!
+//! OWNERS names the records of the frames after it that make the director's interactive objects
+//! (the objects a viewer may move, turn or scale; a NOTE's `objects` describes them): its runs
+//! (u32 count, then per run its first record, its records and its object's id, u32 each), until
+//! the next OWNERS. A take without interactive objects has none.
+//!
 //! ENVIRONMENT carries an environment's picture (the light around a 3D view: `environment`), sent
 //! when it is added, before any frame that shows it.
 //!
@@ -44,6 +49,7 @@ pub(crate) const SOUND: u8 = 10;
 pub(crate) const ARRAY: u8 = 11;
 pub(crate) const END: u8 = 12;
 pub(crate) const ENVIRONMENT: u8 = 13;
+pub(crate) const OWNERS: u8 = 15;
 
 /// The keys a record draws: shapes, brushes (fill and stroke, of both paints), texture.
 pub(crate) const KEYS: usize = 7;
@@ -241,6 +247,15 @@ impl Writer {
         self.arrays.retain(|k, _| keep.contains(k));
         self.parents.retain(|k, _| keep.contains(k));
         (self.slots, self.records) = (slots, last);
+    }
+    /// The interactive objects' records in the frames after this: (first record, records, object).
+    /// (Python records none yet: Capy's take writer sends them, from its films.)
+    #[cfg(test)]
+    pub(crate) fn owners(&mut self, runs: &[[u32; 3]]) {
+        let at = self.begin(OWNERS);
+        self.put(&(runs.len() as u32).to_le_bytes());
+        self.put(bytemuck::cast_slice(runs));
+        self.end(at);
     }
     pub(crate) fn note(&mut self, json: &str) {
         let at = self.begin(NOTE);

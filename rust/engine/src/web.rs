@@ -198,6 +198,59 @@ impl Player {
         self.player.scene().map(str::to_owned)
     }
 
+    /// The director's interactive objects drawn in the frame shown: `[{id, label, move, rotate,
+    /// scale}]`, the last three what its viewer may do to it.
+    pub fn objects(&self) -> js_sys::Array {
+        let set = |o: &js_sys::Object, k: &str, v: JsValue| {
+            let _ = js_sys::Reflect::set(o, &k.into(), &v);
+        };
+        self.player
+            .objects()
+            .into_iter()
+            .map(|object| -> JsValue {
+                let o = js_sys::Object::new();
+                set(&o, "id", object.id.into());
+                set(&o, "label", object.label.into());
+                set(&o, "move", object.moves.into());
+                set(&o, "rotate", object.rotate.into());
+                set(&o, "scale", object.scale.into());
+                o.into()
+            })
+            .collect()
+    }
+
+    /// The topmost interactive object at (x, y), pixels from the canvas's top left: its id, or
+    /// none. Its shapes' boxes as they show (a box, not the ink: a click near a thin diagonal
+    /// stroke's box may take it).
+    pub fn pick(&self, x: f64, y: f64) -> Option<u32> {
+        self.player.pick(x, y)
+    }
+
+    /// Object `id`'s bounds in the frame shown, as drawn (posed): [x0, y0, x1, y1], pixels from
+    /// the canvas's top left; none if it isn't in that frame.
+    pub fn bounds(&self, id: u32) -> Option<Vec<f32>> {
+        self.player.bounds(id).map(|b| b.to_vec())
+    }
+
+    /// Hold object `id` moved by (dx, dy) canvas pixels, turned by `angle` radians (clockwise on
+    /// the screen) and scaled by `scale`, about its centre in the frame shown, until `reset()`:
+    /// each call replaces its pose. In 3D it moves in the picture's plane and turns about the
+    /// line of sight. Whether it is in the frame shown. The page pauses the film first.
+    pub fn pose(&mut self, id: u32, dx: f64, dy: f64, angle: f64, scale: f64) -> bool {
+        self.player.pose(id, dx, dy, angle, scale)
+    }
+
+    /// Let every pose go: the objects drawn as the film has them.
+    pub fn reset(&mut self) {
+        self.player.reset();
+    }
+
+    /// Show the player's own controls (and what it flashes, and its keys' list), or not: a page
+    /// drawing its own. Captions still show.
+    pub fn face(&mut self, show: bool) {
+        self.player.show_face(show);
+    }
+
     /// The film's own size, its frames' (pixels): [width, height]; none before its first take.
     #[wasm_bindgen(getter)]
     pub fn film(&self) -> Option<Vec<u32>> {
