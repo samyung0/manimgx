@@ -370,6 +370,15 @@ impl Player {
         self.player.theme(paper);
     }
 
+    /// While playing, stop the clock at `t` seconds: paused there, at the last frame that begins
+    /// before `t` (for a slide's end, its own last frame, not the next slide's first; `time` then
+    /// reads that frame's start, within the slide). None (or no argument): no hold. A play from
+    /// the hold, or past it, runs on; a seek back before it and a play stop there again.
+    #[wasm_bindgen(js_name = holdAt)]
+    pub fn hold_at(&mut self, t: Option<f64>) {
+        self.player.hold_at(t);
+    }
+
     /// Show the player's own controls (and what it flashes, and its keys' list), or not: a page
     /// drawing its own. Captions still show.
     pub fn face(&mut self, show: bool) {

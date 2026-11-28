@@ -69,6 +69,26 @@ impl Clock {
         self.since = None;
     }
 
+    /// Running from before `stop`, the time shown at `at` held there: a clock running toward a
+    /// hold reads no further than it.
+    fn shown(&self, at: Instant, stop: Option<f64>) -> f64 {
+        let t = self.at(at);
+        match stop {
+            Some(stop) if self.playing() && self.time < stop => t.min(stop),
+            _ => t,
+        }
+    }
+
+    /// Running from before `stop`, and reaching it by `at`: it stops exactly there, paused.
+    /// Whether it stopped. (Playing again from `stop`, or from past it, runs on.)
+    fn hold(&mut self, at: Instant, stop: f64) -> bool {
+        if !self.playing() || self.time >= stop || self.at(at) < stop {
+            return false;
+        }
+        (self.time, self.since) = (stop, None);
+        true
+    }
+
     /// Keep it within the film: at its end, it stops there; past its last frame made (or a time
     /// beyond it the clock was set to) while it is being made, it waits there, and runs on once
     /// more is made.
@@ -84,6 +104,13 @@ impl Clock {
             self.since = Some(Instant::now());
         }
     }
+}
+
+/// The time a hold at `t` seconds stops the clock at, for frames `fps` a second: the start of
+/// the last frame that begins before `t`. For a slide's end (the next slide's start, a frame's
+/// start), its last frame, not the next slide's first; for a `t` within a frame, that frame.
+fn held_frame(t: f64, fps: f64) -> f64 {
+    ((t * fps - 1e-6).ceil() - 1.0).max(0.0) / fps
 }
 
 /// A note of the director's, as JSON has it: one of these at a time (see `Film`).
@@ -472,6 +499,7 @@ pub(crate) struct Player {
     fullscreen: bool,
     mac: bool,
     face: bool,              // its own controls show (a page may draw its own instead)
+    hold: Option<f64>,       // seconds a page asked the clock to stop at, playing up to it (`hold_at`)
     hidden: bool,            // it takes no picture: drawn again once it shows
     counting: bool,          // the frame drawn last has its see-through count coming back
     due: bool,               // to be drawn
@@ -503,6 +531,7 @@ impl Player {
             fullscreen: false,
             mac: options.mac,
             face: true,
+            hold: None,
             hidden: false,
             counting: false,
             due: true,
@@ -571,9 +600,15 @@ impl Player {
         self.take().map_or(0.0, |(frames, fps, ended)| f64::from(frames.saturating_sub(u32::from(!ended))) / fps)
     }
 
-    /// The time shown: the clock's when a frame drawn now is seen, within what is made.
+    /// The time shown: the clock's when a frame drawn now is seen (no further than a hold it
+    /// runs toward), within what is made.
     pub(crate) fn time(&self) -> f64 {
-        self.clock.at(Instant::now() + self.ahead).clamp(0.0, self.made())
+        self.clock.shown(Instant::now() + self.ahead, self.stop_at()).clamp(0.0, self.made())
+    }
+
+    /// Where a page's hold stops the clock: its frame's time (see `held_frame`).
+    fn stop_at(&self) -> Option<f64> {
+        Some(held_frame(self.hold?, self.take()?.1))
     }
 
     /// Whether the clock runs on past what is made: the film waits for its frames.
@@ -960,6 +995,9 @@ impl Player {
     pub(crate) fn draw(&mut self, presenting: impl FnOnce()) -> Result<(), String> {
         self.due = false;
         let (made, ended, playing) = (self.made(), self.take().is_some_and(|t| t.2), self.clock.playing());
+        if let Some(stop) = self.stop_at() {
+            self.clock.hold(Instant::now() + self.ahead, stop);
+        }
         self.clock.bound(made, ended);
         let time = self.time();
         let shown = self.takes.show(time);
@@ -1179,6 +1217,14 @@ impl Player {
         self.due = true;
     }
 
+    /// While playing, stop the clock at `t` seconds (see `held_frame`: a slide's end shows its
+    /// last frame), paused there; none: no hold. A play from the hold, or past it, runs on.
+    #[cfg(feature = "web")]
+    pub(crate) fn hold_at(&mut self, t: Option<f64>) {
+        self.hold = t.filter(|t| t.is_finite());
+        self.due = true;
+    }
+
     /// Show its own controls, or not (a page drawing its own).
     #[cfg(feature = "web")]
     pub(crate) fn show_face(&mut self, show: bool) {
@@ -1220,6 +1266,34 @@ mod tests {
         assert_eq!(key("ArrowLeft", meta), None);
         assert_eq!(key("x", none), None);
         assert_eq!(key("Tab", none), None);
+    }
+
+    #[test]
+    fn a_hold_stops_the_clock_at_the_last_frame_before_it() {
+        // a slide's end (a frame's start, the next slide's first): the frame before it
+        assert_eq!(held_frame(2.0, 30.0), 59.0 / 30.0);
+        // within a frame: that frame; at the film's start, its first
+        assert_eq!(held_frame(2.01, 30.0), 2.0);
+        assert_eq!(held_frame(0.0, 30.0), 0.0);
+        let start = Instant::now();
+        let later = |s: f64| start + Duration::from_secs_f64(s);
+        let mut clock = Clock { time: 1.0, since: Some(start), rate: 1.0 };
+        let stop = held_frame(2.0, 30.0);
+        // running toward it, the time reads no further than it, and it stops exactly there
+        assert_eq!(clock.shown(later(0.5), Some(stop)), 1.5);
+        assert_eq!(clock.shown(later(1.5), Some(stop)), stop);
+        assert!(!clock.hold(later(0.5), stop));
+        assert!(clock.hold(later(1.5), stop));
+        assert!(!clock.playing());
+        assert_eq!(clock.at(later(9.0)), stop);
+        // played again from the hold, it runs on past it
+        clock.since = Some(start);
+        assert!(!clock.hold(later(1.0), stop));
+        assert_eq!(clock.shown(later(1.0), Some(stop)), stop + 1.0);
+        // twice as fast, it stops there too
+        let mut fast = Clock { time: 0.0, since: Some(start), rate: 2.0 };
+        assert!(fast.hold(later(1.0), stop));
+        assert_eq!(fast.time, stop);
     }
 
     #[test]
