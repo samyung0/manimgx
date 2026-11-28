@@ -362,6 +362,12 @@ impl Player {
         self.player.set_rate(rate).map_err(error)
     }
 
+    /// Show the film as on paper (`true`: a light ground, dark ink, its hues kept; its lightness
+    /// turned over, the picture's every pixel) or as it was made.
+    pub fn theme(&mut self, paper: bool) {
+        self.player.theme(paper);
+    }
+
     /// Show the player's own controls (and what it flashes, and its keys' list), or not: a page
     /// drawing its own. Captions still show.
     pub fn face(&mut self, show: bool) {
