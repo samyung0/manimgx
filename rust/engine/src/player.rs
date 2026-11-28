@@ -222,7 +222,7 @@ enum Presented {
 const COMPOSITE: &str = r"
 @group(0) @binding(0) var film: texture_2d<f32>;
 @group(0) @binding(1) var face: texture_2d<f32>;
-// the film's rectangle (pixels: x0, y0, x1, y1); whether there is a face, whether on paper
+// the film's rectangle (pixels: x0, y0, x1, y1), and whether there is a face
 @group(0) @binding(2) var<uniform> place: array<vec4<f32>, 2>;
 
 @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
@@ -230,50 +230,14 @@ const COMPOSITE: &str = r"
     return vec4<f32>(uv * 2.0 - 1.0, 0.0, 1.0);
 }
 
-fn linear(c: vec3<f32>) -> vec3<f32> {
-    return select(pow((c + 0.055) / 1.055, vec3<f32>(2.4)), c / 12.92, c <= vec3<f32>(0.04045));
-}
-fn encoded(c: vec3<f32>) -> vec3<f32> {
-    return select(1.055 * pow(c, vec3<f32>(1.0 / 2.4)) - 0.055, c * 12.92, c <= vec3<f32>(0.0031308));
-}
-
-// a colour as on paper: its lightness (OKLab's L) turned over, its hue and chroma kept, so a
-// black ground is near white and white ink near black; a colour's lightness is drawn toward the
-// middle by its chroma, so a bright hue is a deeper one of itself, not near black
-fn on_paper(c: vec3<f32>) -> vec3<f32> {
-    let l = linear(c);
-    let lms = pow(mat3x3<f32>(
-        vec3<f32>(0.4122214708, 0.2119034982, 0.0883024619),
-        vec3<f32>(0.5363325363, 0.6806995451, 0.2817188376),
-        vec3<f32>(0.0514459929, 0.1073969566, 0.6299787005)) * l, vec3<f32>(1.0 / 3.0));
-    let lab = mat3x3<f32>(
-        vec3<f32>(0.2104542553, 1.9779984951, 0.0259040371),
-        vec3<f32>(0.7936177850, -2.4285922050, 0.7827717662),
-        vec3<f32>(-0.0040720468, 0.4505937099, -0.8086757660)) * lms;
-    let chroma = clamp(length(lab.yz) / 0.2, 0.0, 1.0);
-    let turned = vec3<f32>(mix(0.98 - 0.86 * lab.x, 0.5, 0.5 * chroma), lab.y, lab.z);
-    let back = mat3x3<f32>(
-        vec3<f32>(1.0, 1.0, 1.0),
-        vec3<f32>(0.3963377774, -0.1055613458, -0.0894841775),
-        vec3<f32>(0.2158037573, -0.0638541728, -1.2914855480)) * turned;
-    let rgb = mat3x3<f32>(
-        vec3<f32>(4.0767416621, -1.2684380046, -0.0041960863),
-        vec3<f32>(-3.3077115913, 2.6097574011, -0.7034186147),
-        vec3<f32>(0.2309699292, -0.3413193965, 1.7076147010)) * (back * back * back);
-    return encoded(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)));
-}
-
-// the film where it is placed, pixel for pixel (black around it), as on paper if asked, the
-// face over it: both premultiplied
+// the film where it is placed, pixel for pixel (black around it), the face over it: both
+// premultiplied
 @fragment fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
     let xy = vec2<i32>(floor(p.xy));
     let film_at = place[0];
     var color = vec3<f32>(0.0);
     if (p.x >= film_at.x && p.x < film_at.z && p.y >= film_at.y && p.y < film_at.w) {
         color = textureLoad(film, xy - vec2<i32>(film_at.xy), 0).rgb;
-    }
-    if (place[1].y > 0.5) {
-        color = on_paper(color);
     }
     if (place[1].x > 0.5) {
         let over = textureLoad(face, xy, 0);
@@ -334,10 +298,9 @@ impl Screen {
         self.surface.configure(&gpu.device, &self.config);
     }
 
-    /// The commands that put the film (at `place`, pixels; as on `paper`, or not) and the face
-    /// over it into `view`.
-    fn composite(&self, gpu: &Gpu, view: &wgpu::TextureView, film: Option<&wgpu::TextureView>, face: Option<&wgpu::TextureView>, place: [f32; 4], paper: bool) -> wgpu::CommandEncoder {
-        let flags = [f32::from(u8::from(face.is_some())), f32::from(u8::from(paper)), 0.0, 0.0];
+    /// The commands that put the film (at `place`, pixels) and the face over it into `view`.
+    fn composite(&self, gpu: &Gpu, view: &wgpu::TextureView, film: Option<&wgpu::TextureView>, face: Option<&wgpu::TextureView>, place: [f32; 4]) -> wgpu::CommandEncoder {
+        let flags = [f32::from(u8::from(face.is_some())), 0.0, 0.0, 0.0];
         gpu.queue.write_buffer(&self.place, 0, bytemuck::cast_slice(&[place, flags]));
         let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("composite"),
@@ -367,7 +330,7 @@ impl Screen {
 
     /// Put the film (at `place`, pixels) and the face over it on the screen; `presenting` just
     /// before it is presented.
-    fn present(&mut self, gpu: &Gpu, film: Option<&wgpu::TextureView>, face: Option<&wgpu::TextureView>, place: [f32; 4], paper: bool, presenting: impl FnOnce()) -> Presented {
+    fn present(&mut self, gpu: &Gpu, film: Option<&wgpu::TextureView>, face: Option<&wgpu::TextureView>, place: [f32; 4], presenting: impl FnOnce()) -> Presented {
         let texture = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
             wgpu::CurrentSurfaceTexture::Occluded => return Presented::Hidden,
@@ -377,7 +340,7 @@ impl Screen {
             }
             _ => return Presented::Again,
         };
-        let encoder = self.composite(gpu, &texture.texture.create_view(&Default::default()), film, face, place, paper);
+        let encoder = self.composite(gpu, &texture.texture.create_view(&Default::default()), film, face, place);
         gpu.queue.submit(Some(encoder.finish()));
         presenting();
         gpu.queue.present(texture);
@@ -509,7 +472,6 @@ pub(crate) struct Player {
     fullscreen: bool,
     mac: bool,
     face: bool,              // its own controls show (a page may draw its own instead)
-    paper: bool,             // the film shown as on paper: light ground, dark ink (`theme`)
     hidden: bool,            // it takes no picture: drawn again once it shows
     counting: bool,          // the frame drawn last has its see-through count coming back
     due: bool,               // to be drawn
@@ -541,7 +503,6 @@ impl Player {
             fullscreen: false,
             mac: options.mac,
             face: true,
-            paper: false,
             hidden: false,
             counting: false,
             due: true,
@@ -1048,8 +1009,7 @@ impl Player {
         let film = self.takes.shown.as_ref().and_then(|t| t.player.targets.as_ref()).map(|t| &t.frame.color);
         let face = over.then(|| self.chrome.player.targets.as_ref().map(|t| &t.frame.color)).flatten();
         let screen = &mut self.screen;
-        let paper = self.paper;
-        match with_gpu(|gpu| screen.present(gpu, film, face, place, paper, presenting))? {
+        match with_gpu(|gpu| screen.present(gpu, film, face, place, presenting))? {
             Presented::Shown => {}
             Presented::Hidden => self.hidden = true,
             Presented::Again => self.due = true,
@@ -1211,10 +1171,11 @@ impl Player {
         Ok(())
     }
 
-    /// Show the film as on paper (light ground, dark ink, hues kept), or as it was made.
+    /// Show the film as on paper (light ground, dark ink, hues kept; its images as made), or as
+    /// it was made.
     #[cfg(feature = "web")]
     pub(crate) fn theme(&mut self, paper: bool) {
-        self.paper = paper;
+        self.takes.theme(paper);
         self.due = true;
     }
 

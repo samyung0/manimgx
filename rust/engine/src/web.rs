@@ -362,8 +362,10 @@ impl Player {
         self.player.set_rate(rate).map_err(error)
     }
 
-    /// Show the film as on paper (`true`: a light ground, dark ink, its hues kept; its lightness
-    /// turned over, the picture's every pixel) or as it was made.
+    /// Show the film as on paper (`true`: a light ground, dark ink, its hues kept) or as it was
+    /// made. Its colors turn (each shape's paint, gradients, the background), before light: a lit
+    /// surface's base color turns, and it is lit as made, its lit side the lighter. Images and
+    /// textures keep their pixels.
     pub fn theme(&mut self, paper: bool) {
         self.player.theme(paper);
     }

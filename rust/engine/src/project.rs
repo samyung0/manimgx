@@ -361,6 +361,7 @@ pub(crate) struct Projector {
     stop: Option<(u32, u32)>,        // the object's stop shown instead of the film's frame
     seen: Option<(Vec<f32>, u32)>,   // the view last drawn (as drawn), and the film's frame then
     pub(crate) three_d: bool,        // the frame last drawn is a 3D view's
+    paper: bool,                     // its colors shown as on paper (`theme`)
 }
 
 /// The fields of a FRAME after its repeat count (and of a STOP after its frame): a shot from
@@ -515,6 +516,7 @@ impl Projector {
         if (t.player.width, t.player.height) != size {
             (t.player.width, t.player.height, t.player.targets) = (size.0, size.1, None);
         }
+        t.player.paper(self.paper);
         let views = t.views(at)?;
         let owners = t.at(at).expect("drawn").owners.clone();
         let mut views = resized(&views, t.size, size);
@@ -709,6 +711,15 @@ impl Projector {
         let Some((now, centre)) = self.posed_centre(id, pivot) else { return false };
         self.hold_pose(id, after(&turned(centre, axis, angle), &now), followers);
         true
+    }
+
+    /// Show the takes' colors as on paper, or as made (see `render::Player::paper`).
+    #[cfg(feature = "web")]
+    pub(crate) fn theme(&mut self, paper: bool) {
+        if self.paper != paper {
+            self.paper = paper;
+            self.drawn = None;
+        }
     }
 
     /// Take a 3D view's camera round its focus, closer, and the scene turned (see `Orbit`), on

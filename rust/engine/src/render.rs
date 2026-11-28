@@ -246,6 +246,7 @@ pub(crate) struct Store {
     dead: usize, // bytes of evicted shapes still in the arrays
     generation: u64,
     dirty: Vec<(usize, Range<usize>)>, // (array, bytes) written in place since the GPU looked
+    pub(crate) paper: bool, // its colors shown as on paper (`on_paper`; the rows as made here, turned on the way to the GPU)
 }
 
 const VERTEX_BYTES: usize = 16 + 16 + 8; // vertex, extra, link
@@ -651,8 +652,16 @@ fn oklab(c: [f32; 4]) -> [f32; 3] {
 }
 
 /// OKLab → sRGB, as the shader's `srgb`.
-#[allow(clippy::excessive_precision)]
 fn srgb(lab: [f32; 3]) -> [f32; 3] {
+    linear_rgb(lab).map(|x| {
+        let l = x.clamp(0.0, 1.0);
+        if l <= 0.0031308 { 12.92 * l } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 }
+    })
+}
+
+/// OKLab → linear sRGB, unclamped (out of gamut: a channel past 0 or 1).
+#[allow(clippy::excessive_precision)]
+fn linear_rgb(lab: [f32; 3]) -> [f32; 3] {
     let r = [
         lab[0] + 0.3963377774 * lab[1] + 0.2158037573 * lab[2],
         lab[0] - 0.1055613458 * lab[1] - 0.0638541728 * lab[2],
@@ -664,10 +673,6 @@ fn srgb(lab: [f32; 3]) -> [f32; 3] {
         -1.2684380046 * r[0] + 2.6097574011 * r[1] - 0.3413193965 * r[2],
         -0.0041960863 * r[0] - 0.7034186147 * r[1] + 1.7076147010 * r[2],
     ]
-    .map(|x| {
-        let l = x.clamp(0.0, 1.0);
-        if l <= 0.0031308 { 12.92 * l } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 }
-    })
 }
 
 /// Color a → b at t, as every color in ManimGX mixes (the shader's `mix_rgba`, Python's
@@ -688,6 +693,29 @@ fn mix_rgba(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
     let lab = [0, 1, 2].map(|i| if opacity > 1e-9 { (la[i] * wa + lb[i] * wb) / opacity } else { la[i] + (lb[i] - la[i]) * t });
     let [r, g, b] = srgb(lab);
     [r, g, b, opacity]
+}
+
+/// A color as on paper (`Player::paper`): its lightness (OKLab's L) turned over, its hue, chroma
+/// and opacity kept, so a black ground is near white and white ink near black; its lightness drawn
+/// toward the middle by its chroma, so a bright hue is a deeper one of itself, not near black.
+/// Where that is past what sRGB shows, its chroma gives way (its hue kept, as clipping would not).
+pub(crate) fn on_paper(c: [f32; 4]) -> [f32; 4] {
+    let [l, a, b] = oklab(c);
+    let chroma = ((a * a + b * b).sqrt() / 0.2).clamp(0.0, 1.0);
+    let turned = 0.98 - 0.86 * l;
+    let l = turned + (0.5 - turned) * 0.5 * chroma;
+    let shown = |k: f32| linear_rgb([l, a * k, b * k]).iter().all(|x| (-1e-4..=1.0 + 1e-4).contains(x));
+    // the most of its chroma that shows (a grey always does)
+    let (mut k, mut over) = (1.0, 1.0);
+    if !shown(k) {
+        k = 0.0;
+        for _ in 0..16 {
+            let mid = (k + over) / 2.0;
+            if shown(mid) { k = mid } else { over = mid }
+        }
+    }
+    let [r, g, b] = srgb([l, a * k, b * k]);
+    [r, g, b, c[3]]
 }
 
 /// The view as Python sends it, read once per frame.
@@ -896,7 +924,14 @@ impl Store {
         Ok(shade(area, centroid, camera.light, seen))
     }
 
-    /// A record's paint, seen through `eye` (see `Paint`); its solid colors unlit.
+    /// A view's background (straight RGBA), as on paper if the store is.
+    fn ground(&self, view: &[f32]) -> [f32; 4] {
+        let c = [0, 1, 2, 3].map(|k| view[VIEW_FLOATS + k]);
+        if self.paper { on_paper(c) } else { c }
+    }
+
+    /// A record's paint, seen through `eye` (see `Paint`); its solid colors unlit, as on paper if
+    /// the store is (an image's pixels are its own: a textured mesh takes only its paint's opacity).
     fn paint(&self, camera: &Camera, eye: &Mat4, r: &Record) -> Result<Paint, String> {
         let brush = |key: u64| if key == 0 { Ok(None) } else { self.brushes.get(&key).map(Some).ok_or_else(|| format!("unknown brush {key}")) };
         let (fill_rows, stroke_rows) = (brush(r.fill_rows)?, brush(r.stroke_rows)?);
@@ -917,10 +952,11 @@ impl Store {
             let length2 = (d[0] * d[0] + d[1] * d[1]).max(f32::MIN_POSITIVE);
             gradient = [from[0], from[1], d[0] / length2, d[1] / length2];
         }
+        let ink = |c: [f32; 4]| if self.paper { on_paper(c) } else { c };
         Ok(Paint {
-            fill: solid(r.fill, r.fill2, fc),
-            stroke: solid(r.stroke, r.stroke2, sc),
-            background: mix_rgba(r.background, r.background2, mix),
+            fill: ink(solid(r.fill, r.fill2, fc)),
+            stroke: ink(solid(r.stroke, r.stroke2, sc)),
+            background: ink(mix_rgba(r.background, r.background2, mix)),
             gradient,
             brush: [fo, fc, so, sc],
             brush2: [fill2, stroke2, if fill2 == fo && stroke2 == so { 0 } else { mix.to_bits() }, (r.flags >> STYLE) as u32 & 15],
@@ -1761,6 +1797,20 @@ fn whole(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
     wgpu::BindGroupEntry { binding, resource: buffer.as_entire_binding() }
 }
 
+impl Player {
+    /// Show its colors as on paper (`on_paper`: the records' paint, the paint rows, the views'
+    /// backgrounds; images as made), or as made. The rows go to the GPU again.
+    #[cfg(feature = "player")]
+    pub(crate) fn paper(&mut self, on: bool) {
+        if self.store.paper != on {
+            self.store.paper = on;
+            if let Some(buffers) = &mut self.buffers {
+                buffers.sent[3] = 0;
+            }
+        }
+    }
+}
+
 fn store_limit(limits: &wgpu::Limits, array: usize) -> u64 {
     if array == 2 { limits.max_buffer_size } else { limits.max_storage_buffer_binding_size.min(limits.max_buffer_size) }
 }
@@ -1842,9 +1892,17 @@ impl Player {
             buffers.sent = [0; 7];
             buffers.generation = s.generation;
         }
+        // the paint rows as on paper, if the store is (it keeps them as made)
+        let sent = |k: usize, range: Range<usize>| -> std::borrow::Cow<'_, [u8]> {
+            if k == 3 && s.paper {
+                let rows: Vec<[f32; 4]> = s.rows[range.start / 16..range.end / 16].iter().map(|&c| on_paper(c)).collect();
+                return std::borrow::Cow::Owned(bytemuck::cast_slice(&rows).to_vec());
+            }
+            std::borrow::Cow::Borrowed(&arrays[k][range])
+        };
         for (k, range) in &dirty {
             if range.end <= buffers.sent[*k] && !range.is_empty() {
-                gpu.queue.write_buffer(&buffers.statics[*k], range.start as u64, &arrays[*k][range.clone()]);
+                gpu.queue.write_buffer(&buffers.statics[*k], range.start as u64, &sent(*k, range.clone()));
             }
         }
         for (k, bytes) in arrays.iter().enumerate() {
@@ -1861,7 +1919,7 @@ impl Player {
                 rebind = true;
             }
             if buffers.sent[k] < bytes.len() {
-                gpu.queue.write_buffer(&buffers.statics[k], buffers.sent[k] as u64, &bytes[buffers.sent[k]..]);
+                gpu.queue.write_buffer(&buffers.statics[k], buffers.sent[k] as u64, &sent(k, buffers.sent[k]..bytes.len()));
                 buffers.sent[k] = bytes.len();
             }
         }
@@ -2106,7 +2164,7 @@ impl Player {
                 let base: Vec<usize> = order.iter().copied().filter(|k| !path(k)).collect();
                 let offset = instances.len() as u32;
                 let mut draws = Vec::with_capacity(f.records.len());
-                let background = [0, 1, 2, 3].map(|k| f.view[VIEW_FLOATS + k]);
+                let background = self.store.ground(&f.view);
                 let mut plan = if paths.is_empty() { None } else { Some(gpu.vector.plan(&self.store, &camera, &f.records, &paths, background)?) };
                 // where its listed see-through layers can paint: their footprints together (the whole view where one
                 // cannot be bounded)
@@ -2172,7 +2230,7 @@ impl Player {
                 let glow = bloom_of(&f.view).filter(|_| light || plan.as_ref().is_some_and(|p| p.lit));
                 Drawing::Raster { offset, draws, listed, sprites: sprites_here, lists, slabs, light, glow, plan, shadows, cast }
             } else {
-                let background = [0, 1, 2, 3].map(|k| f.view[VIEW_FLOATS + k]);
+                let background = self.store.ground(&f.view);
                 let plan = gpu.vector.plan(&self.store, &camera, &f.records, &self.order(&camera, &f.records)?, background)?;
                 let mut groups = Vec::with_capacity(plan.groups.len());
                 for group in &plan.groups {
@@ -2391,7 +2449,7 @@ impl Player {
                     let rasterized = !draws.is_empty();
                     let base = plan.as_ref().filter(|_| rasterized).map(|_| gpu.vector.base(&gpu.device, [canvas.width, canvas.height]));
                     let base_light = light.then(|| gpu.vector.base_light(&gpu.device, [canvas.width, canvas.height]));
-                    let background = if plan.is_some() { [0.0; 4] } else { [0, 1, 2, 3].map(|k| f.view[VIEW_FLOATS + k] as f64) };
+                    let background = if plan.is_some() { [0.0; 4] } else { self.store.ground(&f.view).map(f64::from) };
                     let cleared = clear([background[0] * background[3], background[1] * background[3], background[2] * background[3], background[3]]);
                     let pipelines = &gpu.pipelines[&(samples, *light)];
                     // sprites, six vertices each, drawn with `pipeline`
@@ -3334,5 +3392,27 @@ mod orbit_contract {
         assert!((p[2] - 0.5).abs() < 1e-6);
         let back = camera.to_pixels(p).unwrap();
         assert!((back[0] - 300.0).abs() < 1e-2 && (back[1] - 500.0).abs() < 1e-2, "{back:?}");
+    }
+}
+
+#[cfg(test)]
+mod paper {
+    use super::*;
+
+    #[test]
+    fn on_paper_turns_lightness_over_and_keeps_hue_and_opacity() {
+        let lightness = |c: [f32; 4]| oklab(c)[0];
+        // black ground near white, white ink near black, opacity kept
+        let ground = on_paper([0.0, 0.0, 0.0, 1.0]);
+        let ink = on_paper([1.0, 1.0, 1.0, 0.5]);
+        assert!(lightness(ground) > 0.95 && lightness(ink) < 0.15, "{ground:?} {ink:?}");
+        assert_eq!(ink[3], 0.5);
+        // a light hue is a deeper one of itself: its hue kept, its lightness toward the middle;
+        // past sRGB (a yellow as dark), its chroma gives way, its hue still kept
+        for color in [[0.35, 0.55, 0.9, 1.0], [1.0, 0.86, 0.2, 1.0]] {
+            let (a, b) = (oklab(color), oklab(on_paper(color)));
+            assert!((a[2].atan2(a[1]) - b[2].atan2(b[1])).abs() < 0.02, "{a:?} {b:?}");
+            assert!(b[0] > 0.3 && b[0] < a[0], "{b:?}");
+        }
     }
 }
