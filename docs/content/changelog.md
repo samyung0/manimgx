@@ -16,6 +16,16 @@ The notable changes to ManimGX, release by release. The format follows
 ### Removed
 -->
 
+## Unreleased
+
+### Added
+
+- The browser engine's player (Capy's fork) serves a page that draws its own face: `face()`, `slides()`, `captions()`, `rate`, `holdAt()` (the clock stops on a slide's last frame), and `theme()` (a film as on paper: its colors turned before light, its images as made); and lets its viewer hold a film's interactive objects (`objects()`, `pick()`, `bounds()`, `pose()`, `spin()`, `turn()`, `stop()`, `reset()`), turn a 3D view (`orbit()`, `zoom()`, `turnView()`, `resetView()`, `is3d()`), and map between the canvas and the scene (`toScene()`, `toCanvas()`).
+
+### Fixed
+
+- A page that plays a film from its own controls (`play()` from its click) plays the film's sound.
+
 ## 0.1.1
 
 ### Changed
