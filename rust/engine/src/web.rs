@@ -185,6 +185,8 @@ impl Player {
         self.player.playing()
     }
 
+    /// Play from the time shown (from the start, at the end). Called from a click or a key, it
+    /// lets the page sound: the film's sound plays with it.
     pub fn play(&mut self) {
         self.player.play();
     }

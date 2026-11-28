@@ -641,6 +641,7 @@ impl Player {
     }
 
     pub(crate) fn play(&mut self) {
+        self.sound.resume(); // a page plays it from its own click: it may sound from now on
         if self.take().is_some_and(|t| t.2) && self.time() >= self.made() - 1e-6 {
             self.seek(0.0); // from the start again
         }
