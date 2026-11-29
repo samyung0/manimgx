@@ -929,10 +929,12 @@ impl Player {
     fn face(&self, time: f64) -> Face {
         let notes = self.shown_notes();
         let said = match notes {
-            Some(n) if self.captions => n.captions.iter().filter(|c| c.start <= time && time < c.end).map(|c| c.text.clone()).collect(),
+            Some(n) if self.face && self.captions => n.captions.iter().filter(|c| c.start <= time && time < c.end).map(|c| c.text.clone()).collect(),
             _ => Vec::new(),
         };
-        let status = (self.takes.shown.is_none() && self.error.is_none()).then(|| format!("Making {}…", self.scene.as_deref().unwrap_or("the scene")));
+        // a page that hides the face draws its own words: none of these is set, so a player
+        // given no fonts never lays out text
+        let status = (self.face && self.takes.shown.is_none() && self.error.is_none()).then(|| format!("Making {}…", self.scene.as_deref().unwrap_or("the scene")));
         Face {
             size: self.points(),
             time,
@@ -954,7 +956,7 @@ impl Player {
             fullscreen: self.fullscreen,
             flash: self.flash.as_ref().filter(|(_, at)| self.face && at.elapsed() < FLASH).map(|(what, _)| what.clone()),
             status,
-            error: self.error.clone(),
+            error: self.error.clone().filter(|_| self.face),
             help: self.face && self.help,
             mac: self.mac,
         }
