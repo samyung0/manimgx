@@ -194,6 +194,7 @@ struct Curves {
     subpaths: u32,
     flatness: f32, // the largest second difference of a curve's control points (Wang's D)
     miter: f32,    // how far a stroke reaches past the path, in half-widths (its sharpest corner's miter)
+    subpath_room: u32, // subpath ranges it can hold where it is (a live path changes in place)
 }
 
 /// A point cloud's or mesh's index codes, in the order it is drawn: `count` points, triangles or
@@ -221,6 +222,7 @@ impl Raster {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Brush {
     offset: u32,
     count: u32,
@@ -321,6 +323,22 @@ fn flatness(p: &[[f64; 3]]) -> f64 {
     d(p[0], p[1], p[2]).max(d(p[1], p[2], p[3]))
 }
 
+/// The mean of a path's control points and their Newell area vector, all of them one closed
+/// polygon: as Python's `feed.centroid_area` gives a recorded path's.
+#[cfg(feature = "player")]
+fn centroid_area(points: &[[f64; 3]]) -> ([f32; 3], [f32; 3]) {
+    let n = points.len().max(1) as f64;
+    let centroid = [0, 1, 2].map(|k| (points.iter().map(|p| p[k]).sum::<f64>() / n) as f32);
+    let mut area = [0.0f64; 3];
+    for (i, a) in points.iter().enumerate() {
+        let b = points[(i + 1) % points.len()];
+        area[0] += (a[1] - b[1]) * (a[2] + b[2]);
+        area[1] += (a[2] - b[2]) * (a[0] + b[0]);
+        area[2] += (a[0] - b[0]) * (a[1] + b[1]);
+    }
+    (centroid, area.map(|x| x as f32))
+}
+
 /// A curve's control points as the GPU takes them: f32, the first carrying its flatness in w.
 fn gpu_curve(p: &[[f64; 3]]) -> [[f32; 4]; 4] {
     let d = flatness(p) as f32;
@@ -399,7 +417,7 @@ impl Store {
     /// mesh's vertices and index codes.
     #[cfg(any(feature = "python", feature = "player"))]
     fn held(s: &Shape) -> usize {
-        s.count as usize * VERTEX_BYTES + (s.raster.fill.len() + s.raster.stroke.len()) * 4 + s.curves.room as usize * CURVE_BYTES + s.curves.subpaths as usize * 16
+        s.count as usize * VERTEX_BYTES + (s.raster.fill.len() + s.raster.stroke.len()) * 4 + s.curves.room as usize * CURVE_BYTES + s.curves.subpath_room as usize * 16
     }
 
     /// Forget shapes and brushes; their bytes stay until the arrays are packed.
@@ -437,7 +455,7 @@ impl Store {
                 let first = packed.push_curves(&old.points[a..b], c.count as usize);
                 let first_subpath = packed.ranges.len() as u32;
                 packed.ranges.extend_from_slice(&old.ranges[c.first_subpath as usize..(c.first_subpath + c.subpaths) as usize]);
-                shape.curves = Curves { first, room: c.count, first_subpath, ..c };
+                shape.curves = Curves { first, room: c.count, first_subpath, subpath_room: c.subpaths, ..c };
             } else {
                 let (a, b) = (s.base as usize, (s.base + s.count) as usize);
                 let base = packed.push_vertices(&old.vertices[a..b], Some(&old.extras[a..b]));
@@ -473,7 +491,7 @@ impl Store {
         let first_subpath = self.ranges.len() as u32;
         self.ranges.extend_from_slice(ranges);
         let flatness = points.chunks_exact(4).map(flatness).fold(0.0, f64::max) as f32;
-        let curves = Curves { first, count, room: count, first_subpath, subpaths: ranges.len() as u32, flatness, miter: miter(points, ranges) };
+        let curves = Curves { first, count, room: count, first_subpath, subpaths: ranges.len() as u32, flatness, miter: miter(points, ranges), subpath_room: ranges.len() as u32 };
         let (lo, hi) = points.iter().fold(([f32::MAX; 3], [f32::MIN; 3]), |(lo, hi), p| ([0, 1, 2].map(|i| lo[i].min(p[i] as f32)), [0, 1, 2].map(|i| hi[i].max(p[i] as f32))));
         let (plane, planar) = plane(points);
         self.shapes.insert(key, Shape { kind: Kind::Path, curves, base: 0, count: 0, raster: Raster::default(), centroid, area, lo, hi, middle: middle((lo, hi)), plane, planar });
@@ -516,6 +534,75 @@ impl Store {
         (s.lo, s.hi) = tail.iter().fold((s.lo, s.hi), |(lo, hi), p| ([0, 1, 2].map(|i| lo[i].min(p[i] as f32)), [0, 1, 2].map(|i| hi[i].max(p[i] as f32))));
         s.curves = curves;
         Ok(())
+    }
+
+    /// Path `key` set to these curves (a live path): where it is when they fit its room, else
+    /// moved to the end with half as much again to change into (its old place is dead). Its
+    /// curves.
+    #[cfg(feature = "player")]
+    fn set_path(&mut self, key: u64, points: &[[f64; 3]], ranges: &[[u32; 4]], centroid: [f32; 3], area: [f32; 3]) -> u32 {
+        let (count, subpaths) = ((points.len() / 4) as u32, ranges.len() as u32);
+        let fits = self.shapes.get(&key).is_some_and(|s| s.kind == Kind::Path && count <= s.curves.room && subpaths <= s.curves.subpath_room);
+        let mut c = if fits {
+            self.shapes[&key].curves
+        } else {
+            if let Some(s) = self.shapes.remove(&key) {
+                self.dead += Self::held(&s);
+            }
+            let (room, subpath_room) = ((count + count / 2).max(64), (subpaths + subpaths / 2).max(8));
+            let first = self.push_curves(&[], room as usize);
+            let first_subpath = self.ranges.len() as u32;
+            self.ranges.resize(self.ranges.len() + subpath_room as usize, [0; 4]);
+            Curves { first, room, first_subpath, subpath_room, ..Curves::default() }
+        };
+        let at = 4 * c.first as usize;
+        self.points[at..at + points.len()].copy_from_slice(points);
+        for (k, p) in points.chunks_exact(4).enumerate() {
+            self.ctrl[at + 4 * k..at + 4 * k + 4].copy_from_slice(&gpu_curve(p));
+        }
+        self.dirty.push((5, at * 16..(at + points.len()) * 16));
+        let fs = c.first_subpath as usize;
+        self.ranges[fs..fs + ranges.len()].copy_from_slice(ranges);
+        self.dirty.push((6, fs * 16..(fs + ranges.len()) * 16));
+        (c.count, c.subpaths) = (count, subpaths);
+        c.flatness = points.chunks_exact(4).map(flatness).fold(0.0, f64::max) as f32;
+        c.miter = miter(points, ranges);
+        let (lo, hi) = points.iter().fold(([f32::MAX; 3], [f32::MIN; 3]), |(lo, hi), p| ([0, 1, 2].map(|i| lo[i].min(p[i] as f32)), [0, 1, 2].map(|i| hi[i].max(p[i] as f32))));
+        let (plane, planar) = plane(points);
+        self.shapes.insert(key, Shape { kind: Kind::Path, curves: c, base: 0, count: 0, raster: Raster::default(), centroid, area, lo, hi, middle: middle((lo, hi)), plane, planar });
+        count
+    }
+
+    /// Mesh `key`'s vertices and extras written again in place (a live mesh of the same count:
+    /// its triangles and faces stay). Whether it had that many.
+    #[cfg(feature = "player")]
+    fn set_vertices(&mut self, key: u64, vertices: &[[f32; 4]], extras: &[[f32; 4]]) -> bool {
+        let Some(s) = self.shapes.get(&key).filter(|s| s.kind == Kind::Mesh && s.count as usize == vertices.len()) else { return false };
+        let base = s.base as usize;
+        self.vertices[base..base + vertices.len()].copy_from_slice(vertices);
+        self.extras[base..base + extras.len()].copy_from_slice(extras);
+        self.dirty.push((0, base * 16..(base + vertices.len()) * 16));
+        self.dirty.push((4, base * 16..(base + extras.len()) * 16));
+        let (lo, hi) = bounds(vertices);
+        let n = vertices.len().max(1) as f32;
+        let centroid = [0, 1, 2].map(|k| vertices.iter().map(|v| v[k]).sum::<f32>() / n);
+        let s = self.shapes.get_mut(&key).expect("present");
+        (s.lo, s.hi, s.middle, s.centroid) = (lo, hi, middle((lo, hi)), centroid);
+        true
+    }
+
+    /// Brush `key`'s rows set (a live mesh's), in place when it has as many.
+    #[cfg(feature = "player")]
+    fn set_rows(&mut self, key: u64, rows: &[[f32; 4]]) {
+        if let Some(b) = self.brushes.get(&key).filter(|b| b.count as usize == rows.len()).copied() {
+            let at = b.offset as usize;
+            self.rows[at..at + rows.len()].copy_from_slice(rows);
+            self.dirty.push((3, at * 16..(at + rows.len()) * 16));
+            self.brushes.get_mut(&key).expect("present").see_through = rows.iter().any(|r| r[3] < 1.0);
+        } else {
+            self.evict(&[key]);
+            self.add_rows(key, rows);
+        }
     }
 
     fn add_points(&mut self, key: u64, vertices: &[[f32; 4]]) {
@@ -2737,6 +2824,60 @@ impl Player {
         Ok(())
     }
 
+    /// Path `key` set to control points (float64 x, y, z; four per curve) and subpaths (u32
+    /// first curve, end curve, closed, 0), in place where they fit (a live path). Its curves.
+    #[cfg(feature = "player")]
+    pub(crate) fn set_path(&mut self, key: u64, points: &[u8], subpaths: &[u8]) -> Result<u32, String> {
+        check_key(key)?;
+        let points: Vec<[f64; 3]> = read(points, "points")?;
+        let ranges: Vec<[u32; 4]> = read(subpaths, "subpaths")?;
+        if points.is_empty() || !points.len().is_multiple_of(4) || ranges.is_empty() || ranges.iter().any(|r| r[0] >= r[1] || r[1] as usize > points.len() / 4 || r[2] > 1) {
+            return Err("a path is whole curves, its subpaths ranges of them".into());
+        }
+        if points.iter().flatten().any(|x| !x.is_finite()) {
+            return Err("a path's control points are finite".into());
+        }
+        let (centroid, area) = centroid_area(&points);
+        Ok(self.store.set_path(key, &points, &ranges, centroid, area))
+    }
+
+    /// Mesh `key` (a live mesh) from f32 points (x, y, z), normals (x, y, z) and uvs (u, v):
+    /// its vertices written in place when it has that many and no triangles are
+    /// given, else made anew with these triangles (`outline`, `block` as `add_mesh`'s). Its
+    /// raster count.
+    #[cfg(feature = "player")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn set_mesh(&mut self, key: u64, points: &[f32], normals: &[f32], uvs: &[f32], triangles: &[u32], outline: u32, block: u32) -> Result<u32, String> {
+        let n = points.len() / 3;
+        if points.len() != 3 * n || normals.len() != 3 * n || uvs.len() != 2 * n {
+            return Err("a mesh's points, normals and uvs go together".into());
+        }
+        let v: Vec<[f32; 4]> = (0..n).map(|i| [points[3 * i], points[3 * i + 1], points[3 * i + 2], uvs[2 * i + 1]]).collect();
+        let e: Vec<[f32; 4]> = (0..n).map(|i| [normals[3 * i], normals[3 * i + 1], normals[3 * i + 2], uvs[2 * i]]).collect();
+        if triangles.is_empty() {
+            if !self.store.set_vertices(key, &v, &e) {
+                return Err("a mesh changed in place keeps its vertices' count".into());
+            }
+        } else {
+            if triangles.iter().any(|&t| t as usize >= n) || !triangles.len().is_multiple_of(3) {
+                return Err("a mesh's triangles index its vertices".into());
+            }
+            self.store.evict(&[key]);
+            self.store.add_mesh(key, &v, &e, triangles, outline, block);
+        }
+        Ok(self.store.shapes[&key].raster.count)
+    }
+
+    /// Brush `key` from RGBA rows (a live mesh's: one per vertex).
+    #[cfg(feature = "player")]
+    pub(crate) fn set_rows(&mut self, key: u64, rows: &[f32]) -> Result<(), String> {
+        if rows.is_empty() || !rows.len().is_multiple_of(4) {
+            return Err("rows are RGBA".into());
+        }
+        self.store.set_rows(key, rows.as_chunks::<4>().0);
+        Ok(())
+    }
+
     /// Append curves to a path: its last subpath continues with these control points (float64
     /// x, y, z; four per curve); `closed`: whether that subpath now ends where it begins.
     pub(crate) fn grow_path(&mut self, key: u64, points: &[u8], closed: bool) -> Result<(), String> {
@@ -2872,6 +3013,20 @@ impl Player {
 
 #[cfg(feature = "player")]
 impl Record {
+    /// It drawing live shape `key` instead (`count` curves or raster items, whole) in the
+    /// scene's own units, with its paint, widths, flags and place in the order; `rows` (0: its
+    /// own) its fill's rows.
+    pub(crate) fn live(&self, key: u64, count: u32, rows: u64) -> Record {
+        let mut out = *self;
+        if rows != 0 {
+            (out.fill_rows, out.fill_rows2) = (rows, 0);
+        }
+        (out.key1, out.key2, out.m1, out.m2) = (key, 0, IDENTITY, [[0.0; 4]; 3]);
+        out.params[0] = 0.0;
+        out.params[1] = count as f32;
+        out
+    }
+
     /// It placed again by `t` (a placement of the world): both terms' shapes, and its gradient's
     /// axis (term 2 carries no translation).
     pub(crate) fn posed(&self, t: &Mat34) -> Record {
@@ -3392,6 +3547,155 @@ mod orbit_contract {
         assert!((p[2] - 0.5).abs() < 1e-6);
         let back = camera.to_pixels(p).unwrap();
         assert!((back[0] - 300.0).abs() < 1e-2 && (back[1] - 500.0).abs() < 1e-2, "{back:?}");
+    }
+}
+
+#[cfg(all(test, feature = "player"))]
+mod live_contract {
+    use super::*;
+
+    const LIVE: u64 = 1 << 62;
+
+    /// A wave of `n` straight curves along x in one open subpath, then `closed` squares a tenth
+    /// of a unit across, each a closed subpath: (control points, subpaths) as the player takes
+    /// them.
+    fn wave(n: u32, squares: u32) -> (Vec<u8>, Vec<u8>) {
+        let at = |k: u32| [k as f64 / n as f64 * 2.0 - 1.0, 0.5 * (k as f64 * 0.37).sin(), 0.0];
+        let line = |a: [f64; 3], b: [f64; 3]| [0.0, 1.0, 2.0, 3.0].map(|t| [0, 1, 2].map(|i| a[i] + t / 3.0 * (b[i] - a[i])));
+        let mut points: Vec<[f64; 3]> = (0..n).flat_map(|k| line(at(k), at(k + 1))).collect();
+        let mut ranges = vec![[0, n, 0, 0]];
+        for s in 0..squares {
+            let (x, y) = (-0.9 + 0.15 * (s % 12) as f64, -0.9 + 0.15 * (s / 12 % 12) as f64);
+            let c = [[x, y, 0.0], [x + 0.1, y, 0.0], [x + 0.1, y + 0.1, 0.0], [x, y + 0.1, 0.0]];
+            let first = (points.len() / 4) as u32;
+            points.extend((0..4).flat_map(|i| line(c[i], c[(i + 1) % 4])));
+            ranges.push([first, first + 4, 1, 0]);
+        }
+        (bytemuck::cast_slice(&points).to_vec(), bytemuck::cast_slice(&ranges).to_vec())
+    }
+
+    /// A path's curves and subpaths as the store holds them, and what it knows of them.
+    fn held(p: &Player, key: u64) -> (Vec<[f64; 3]>, Vec<[f32; 4]>, Vec<[u32; 4]>, [f32; 2], [u32; 2], [[f32; 3]; 5], [[f64; 3]; 3], bool) {
+        let s = &p.store.shapes[&key];
+        let c = s.curves;
+        let (a, b) = (4 * c.first as usize, 4 * (c.first + c.count) as usize);
+        let ranges = p.store.ranges[c.first_subpath as usize..(c.first_subpath + c.subpaths) as usize].to_vec();
+        (p.store.points[a..b].to_vec(), p.store.ctrl[a..b].to_vec(), ranges, [c.flatness, c.miter], [c.count, c.subpaths], [s.lo, s.hi, s.middle, s.centroid, s.area], s.plane, s.planar)
+    }
+
+    /// A path's centroid and area vector are Python's (`feed.centroid_area`): the mean of its
+    /// control points and their Newell vector, twice the area enclosed.
+    #[test]
+    fn centroid_area_is_pythons() {
+        assert_eq!(centroid_area(&[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]]), ([0.5, 0.5, 0.0], [0.0, 0.0, 2.0]));
+    }
+
+    /// A live path is held as the same path recorded: the same curves, subpaths, bounds, plane,
+    /// flatness, miter, centroid and area — first made, and set again in place.
+    #[test]
+    fn a_live_path_is_held_as_the_same_path_recorded() {
+        let (mut recorded, mut live) = (Player::new(8, 8, 1), Player::new(8, 8, 1));
+        for (n, squares) in [(10, 3), (7, 1)] {
+            let (points, subpaths) = wave(n, squares);
+            let (centroid, area) = centroid_area(&read::<[f64; 3]>(&points, "points").unwrap());
+            recorded.evict(&[5]);
+            let [c0, c1, c2] = centroid;
+            let [a0, a1, a2] = area;
+            recorded.add_path(5, &points, &subpaths, [c0, c1, c2, a0, a1, a2]).unwrap();
+            assert_eq!(live.set_path(LIVE, &points, &subpaths), Ok(n + 4 * squares));
+            assert!(held(&live, LIVE) == held(&recorded, 5));
+        }
+        assert_eq!(live.store.dead, 0, "set again in place");
+    }
+
+    /// A live path that outgrows its room moves once, to room half as large again; it shrinks
+    /// and grows within that room in place, its old place dead (and counted so) only once.
+    #[test]
+    fn a_live_path_grows_and_shrinks_in_its_room() {
+        let mut p = Player::new(8, 8, 1);
+        let set = |p: &mut Player, n: u32, squares: u32| {
+            let (points, subpaths) = wave(n, squares);
+            assert_eq!(p.set_path(LIVE, &points, &subpaths), Ok(n + 4 * squares));
+            let (held_points, _, ranges, ..) = held(p, LIVE);
+            assert_eq!(bytemuck::cast_slice::<[f64; 3], u8>(&held_points), points);
+            assert_eq!(bytemuck::cast_slice::<[u32; 4], u8>(&ranges), subpaths);
+            p.store.shapes[&LIVE].curves
+        };
+        let small = set(&mut p, 10, 0);
+        assert_eq!((small.room, small.subpath_room), (64, 8));
+        let large = set(&mut p, 1000, 100);
+        assert_eq!((large.room, large.subpath_room), (2100, 151));
+        let dead = (64 * CURVE_BYTES + 8 * 16) as usize;
+        assert_eq!(p.store.dead, dead, "the small room's");
+        for (n, squares) in [(10, 0), (1000, 100), (3, 2), (1400, 0)] {
+            let c = set(&mut p, n, squares);
+            assert_eq!((c.first, c.first_subpath, c.room), (large.first, large.first_subpath, large.room), "in place");
+        }
+        assert_eq!(p.store.dead, dead);
+        // packed, it keeps its curves, and room for as many as it has
+        p.store.pack_if_worthwhile(true);
+        let c = p.store.shapes[&LIVE].curves;
+        assert_eq!((p.store.dead, c.room, c.subpath_room), (0, 1400, 1));
+        set(&mut p, 1400, 0);
+        assert_eq!(p.store.dead, 0);
+        assert!(p.set_path(LIVE, &wave(3, 0).0, &[]).is_err(), "a path has a subpath");
+        let mut bad = wave(3, 0).0;
+        bad[..8].copy_from_slice(&f64::NAN.to_le_bytes());
+        assert!(p.set_path(LIVE, &bad, &wave(3, 0).1).is_err(), "and finite control points");
+    }
+
+    /// A record drawing a live path draws what the same path recorded draws, pixel for pixel,
+    /// whatever its record was placed by; so again after growing far past it and back.
+    #[test]
+    fn a_live_record_draws_as_the_recorded_path() {
+        fn image(p: &mut Player, gpu: &mut Gpu, record: Record) -> Vec<u8> {
+            let mut view = vec![0.0; VIEW_LENGTH];
+            for at in [0, 16] {
+                for i in 0..4 {
+                    view[at + i * 5] = 1.0;
+                }
+            }
+            view[32..36].copy_from_slice(&[64.0, 64.0, 32.0, 1.0]);
+            view[42] = 1.0;
+            let frames = [Frame { key: 0, width: 64, height: 64, view, records: vec![record] }];
+            let (mut encoder, ..) = p.encode(gpu, &frames).unwrap();
+            let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 64 * 64 * 4, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo { texture: p.targets.as_ref().unwrap().frame.color.texture(), mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: Some(64) } },
+                wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+            );
+            gpu.queue.submit(Some(encoder.finish()));
+            buffer.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
+            gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            buffer.slice(..).get_mapped_range().unwrap().to_vec()
+        }
+        let paint = |r: Record| Record { stroke: [1.0, 0.5, 0.0, 1.0], stroke2: [1.0, 0.5, 0.0, 1.0], params: [r.params[0], r.params[1], 0.08, 0.0], ..r };
+        with_gpu(|gpu| {
+            let (points, subpaths) = wave(12, 3);
+            let (centroid, area) = centroid_area(&read::<[f64; 3]>(&points, "points").unwrap());
+            let [c0, c1, c2] = centroid;
+            let [a0, a1, a2] = area;
+            let mut reference = Player::new(64, 64, 4);
+            reference.add_path(5, &points, &subpaths, [c0, c1, c2, a0, a1, a2]).unwrap();
+            let expected = image(&mut reference, gpu, paint(Record::filled(5, 24, IDENTITY, [0.2, 0.4, 0.6, 1.0])));
+            assert!(expected.chunks_exact(4).any(|pixel| pixel[..3] != [0, 0, 0]));
+            // the film's record: another path, placed at half and moved
+            let mut p = Player::new(64, 64, 4);
+            let (other, other_subpaths) = wave(3, 0);
+            p.add_path(6, &other, &other_subpaths, [0.0; 6]).unwrap();
+            let placed = [[0.5, 0.0, 0.0, 0.3], [0.0, 0.5, 0.0, -0.2], [0.0, 0.0, 1.0, 0.0]];
+            let film = paint(Record::filled(6, 3, placed, [0.2, 0.4, 0.6, 1.0]));
+            assert_ne!(image(&mut p, gpu, film), expected);
+            let count = p.set_path(LIVE, &points, &subpaths).unwrap();
+            assert_eq!(image(&mut p, gpu, film.live(LIVE, count, 0)), expected);
+            let (far, far_subpaths) = wave(1000, 140);
+            let count = p.set_path(LIVE, &far, &far_subpaths).unwrap();
+            assert_ne!(image(&mut p, gpu, film.live(LIVE, count, 0)), expected);
+            let count = p.set_path(LIVE, &points, &subpaths).unwrap();
+            assert_eq!(image(&mut p, gpu, film.live(LIVE, count, 0)), expected);
+        })
+        .unwrap();
     }
 }
 

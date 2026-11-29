@@ -337,7 +337,36 @@ impl Player {
         self.player.to_canvas([x as f32, y as f32, z.unwrap_or(0.0) as f32]).map(|p| p.to_vec())
     }
 
-    /// Let every pose go, and a stop shown: the objects drawn as the film has them.
+    /// Draw part `part` (its records in order, from 0) of tagged object `id` from these cubic
+    /// Béziers in scene units, until `reset()`: `points` x, y, z of four control points per
+    /// cubic; `subpaths` [first, end, closed, 0] per subpath (cubic indices). It keeps its
+    /// record's paint (fill and stroke), widths and place in the draw order, and its pose. Each
+    /// call sets it again, in place while it fits. Empty `points` and `subpaths`: the part draws
+    /// nothing. `pick`, `bounds` and `toCanvas`-based handles see it as drawn. Its cubics.
+    #[wasm_bindgen(js_name = livePath)]
+    pub fn live_path(&mut self, id: u32, part: u32, points: &[f64], subpaths: &[u32]) -> Result<u32, JsError> {
+        self.player.live_path(id, part, bytemuck::cast_slice(points), bytemuck::cast_slice(subpaths)).map_err(error)
+    }
+
+    /// Draw part `part` of tagged object `id` from this mesh in scene units, until `reset()`:
+    /// `points` and `normals` x, y, z and `uvs` u, v per vertex; `triangles` (empty: the same
+    /// mesh, its vertices written in place), `outline` and `block` as a recorded mesh's; `rows`
+    /// RGBA per vertex (empty: its record's own colors). Its raster count.
+    #[wasm_bindgen(js_name = liveMesh)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn live_mesh(&mut self, id: u32, part: u32, points: &[f32], normals: &[f32], uvs: &[f32], triangles: &[u32], outline: u32, block: u32, rows: &[f32]) -> Result<u32, JsError> {
+        self.player.live_mesh(id, part, points, normals, uvs, triangles, outline, block, rows).map_err(error)
+    }
+
+    /// Hide part `part` of tagged object `id` (one its live drawing doesn't use), or show it
+    /// again, until `reset()`.
+    #[wasm_bindgen(js_name = liveHide)]
+    pub fn live_hide(&mut self, id: u32, part: u32, hidden: bool) {
+        self.player.live_hide(id, part, hidden);
+    }
+
+    /// Let every pose go, a stop shown, and the live parts (`livePath`, `liveMesh`, `liveHide`):
+    /// the objects drawn as the film has them.
     pub fn reset(&mut self) {
         self.player.reset();
     }

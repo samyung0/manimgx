@@ -13,12 +13,14 @@
 //! poses are let go (`reset`); or show one of an object's stops (`stop`: a frame the director
 //! drew with the object's value at one of its values, `STOP`). A viewer may also take a 3D view's
 //! camera round its focus and closer (`orbit`), every frame seen so until it is let go
-//! (`orbit(None)`). Where a pixel of the frame drawn last is in the scene, and back: `to_scene`,
-//! `to_pixels`.
+//! (`orbit(None)`). A page may draw an object's parts live, from shapes it makes as a viewer
+//! moves a slider (`live_path`, `live_mesh`), or hide them (`live_hide`), until `reset`; the
+//! pointer finds them as they are drawn. Where a pixel of the frame drawn last is in the scene,
+//! and back: `to_scene`, `to_pixels`.
 //!
 //! It is the player's (see `player`): in a window and on a page's canvas alike.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::pack::{self, Kind};
@@ -362,6 +364,57 @@ pub(crate) struct Projector {
     seen: Option<(Vec<f32>, u32)>,   // the view last drawn (as drawn), and the film's frame then
     pub(crate) three_d: bool,        // the frame last drawn is a 3D view's
     paper: bool,                     // its colors shown as on paper (`theme`)
+    live: Live,                      // the page's, by object part, until `reset`
+}
+
+/// Objects' parts (an object's records in a frame, in order, from 0) as the page draws them,
+/// until `reset`: each from a shape of its own, or hidden.
+#[derive(Default)]
+struct Live {
+    shapes: HashMap<(u32, u32), LiveShape>,
+    hidden: HashSet<(u32, u32)>,
+    keys: u64, // live keys made
+}
+
+/// A live part's shape in the take's player: `key` (its rows', if it has its own, `key + 1`),
+/// `count` curves or raster items (0: it draws nothing), `rows` (0: its record's own).
+#[derive(Clone, Copy)]
+struct LiveShape {
+    key: u64,
+    count: u32,
+    rows: u64,
+}
+
+/// Live shapes' keys: this bit and an even count (the next odd key for its rows). A take's keys
+/// are content digests, never made so but by a 2^-62 chance, and are never live.
+const LIVE: u64 = 1 << 62;
+
+impl Live {
+    fn is_empty(&self) -> bool {
+        self.shapes.is_empty() && self.hidden.is_empty()
+    }
+
+    /// Whether object `id`'s part `part` is drawn.
+    fn shows(&self, id: u32, part: u32) -> bool {
+        !self.hidden.contains(&(id, part)) && self.shapes.get(&(id, part)).is_none_or(|s| s.count > 0)
+    }
+
+    /// Record `r`, object `id`'s part `part`, as the page draws it (None: not at all).
+    fn record(&self, r: &Record, id: u32, part: u32) -> Option<Record> {
+        if !self.shows(id, part) {
+            return None;
+        }
+        Some(self.shapes.get(&(id, part)).map_or(*r, |s| r.live(s.key, s.count, s.rows)))
+    }
+
+    /// The live key of object `id`'s part `part`: its own, or a new one.
+    fn key(&mut self, id: u32, part: u32) -> u64 {
+        if let Some(s) = self.shapes.get(&(id, part)) {
+            return s.key;
+        }
+        self.keys += 2;
+        LIVE | self.keys
+    }
 }
 
 /// The fields of a FRAME after its repeat count (and of a STOP after its frame): a shot from
@@ -493,6 +546,7 @@ impl Projector {
         if let Some(coming) = &self.coming {
             if coming.has(time) || (coming.ended && !coming.failed) {
                 self.shown = self.coming.take();
+                self.live = Live::default(); // its shapes were the old take's player's
             } else if coming.failed {
                 self.coming = None;
             }
@@ -525,7 +579,7 @@ impl Projector {
         }
         self.three_d = views.last().is_some_and(|f| f.view.get(39).is_some_and(|&x| x > 0.5));
         self.seen = views.last().map(|f| (f.view.clone(), t.frame(time)));
-        let views = hold(&mut self.held, &self.poses, views, owners);
+        let views = hold(&mut self.held, &self.poses, &self.live, views, owners);
         let (mut encoder, _, composited) = t.player.encode(gpu, &views)?;
         self.drawn = Some((t.number, at, size));
         // the count is read for one frame at a time: the next is checked once it is in
@@ -572,50 +626,70 @@ impl Projector {
     }
 }
 
-/// A shot's views as drawn: its interactive objects' records posed as the viewer holds them,
-/// the frame kept as it was (`held`) for the viewer's pointer.
-fn hold<'a>(held: &mut Option<(Frame, Owners)>, poses: &HashMap<u32, Mat34>, mut views: std::borrow::Cow<'a, [Frame]>, owners: Owners) -> std::borrow::Cow<'a, [Frame]> {
+/// A shot's views as drawn: its interactive objects' records as the page and the viewer have
+/// them (drawn live or hidden, then posed), the frame kept as the film has it (`held`) for the
+/// viewer's pointer, which sees them the same way (`Projector::object`).
+fn hold<'a>(held: &mut Option<(Frame, Owners)>, poses: &HashMap<u32, Mat34>, live: &Live, mut views: std::borrow::Cow<'a, [Frame]>, owners: Owners) -> std::borrow::Cow<'a, [Frame]> {
     *held = None;
     if owners.is_empty() {
         return views;
     }
     let frame = views.last().expect("a shot's frame").clone();
-    if !poses.is_empty() {
+    if !poses.is_empty() || !live.is_empty() {
         let records = &mut views.to_mut().last_mut().expect("a shot's frame").records;
-        for (record, id) in runs(&owners, records.len()) {
-            if let Some(t) = poses.get(&id) {
-                records[record] = records[record].posed(t);
+        let mut hidden = Vec::new();
+        for (k, id, part) in parts(&owners, records.len()) {
+            match live.record(&records[k], id, part) {
+                Some(r) => records[k] = poses.get(&id).map_or(r, |t| r.posed(t)),
+                None => hidden.push(k),
             }
+        }
+        if !hidden.is_empty() {
+            hidden.sort_unstable();
+            let mut k = 0;
+            records.retain(|_| {
+                k += 1;
+                hidden.binary_search(&(k - 1)).is_err()
+            });
         }
     }
     *held = Some((frame, owners));
     views
 }
 
-/// Each record of `owners`' runs that a frame of `n` records has, with its object.
-fn runs(owners: &[[u32; 3]], n: usize) -> impl Iterator<Item = (usize, u32)> + '_ {
-    owners.iter().flat_map(move |&[first, count, id]| (first as usize..(first as usize + count as usize).min(n)).map(move |k| (k, id)))
+/// Each record of `owners`' runs that a frame of `n` records has, with its object and its part
+/// (its place among that object's records).
+fn parts(owners: &[[u32; 3]], n: usize) -> impl Iterator<Item = (usize, u32, u32)> + '_ {
+    let mut seen: HashMap<u32, u32> = HashMap::new();
+    owners.iter().flat_map(move |&[first, count, id]| (first as usize..(first as usize + count as usize).min(n)).map(move |k| (k, id))).map(move |(k, id)| {
+        let part = seen.entry(id).or_insert(0);
+        *part += 1;
+        (k, id, *part - 1)
+    })
 }
 
 impl Projector {
-    /// The interactive objects in the frame last drawn, in the order they are drawn.
+    /// The interactive objects in the frame last drawn, in the order they are drawn (those with
+    /// a part shown).
     pub(crate) fn objects(&self) -> Vec<u32> {
         let mut ids = Vec::new();
-        for &[_, _, id] in self.held.as_ref().map_or(&[][..], |(_, owners)| &owners[..]) {
-            if !ids.contains(&id) {
+        let Some((frame, owners)) = self.held.as_ref() else { return ids };
+        for (_, id, part) in parts(owners, frame.records.len()) {
+            if !ids.contains(&id) && self.live.shows(id, part) {
                 ids.push(id);
             }
         }
         ids
     }
 
-    /// Object `id`'s records in the frame last drawn, as drawn (posed), and its camera.
+    /// Object `id`'s records in the frame last drawn, as drawn (live, posed), and its camera.
     fn object(&self, id: u32) -> Option<(Vec<Record>, Camera, &Player)> {
-        let (frame, owners) = self.held.as_ref()?;
-        let pose = self.poses.get(&id);
-        let records: Vec<Record> = runs(owners, frame.records.len()).filter(|&(_, o)| o == id).map(|(k, _)| pose.map_or(frame.records[k], |t| frame.records[k].posed(t))).collect();
-        let player = &self.shown.as_ref()?.player;
-        (!records.is_empty()).then(|| (records, Camera::new(&frame.view), player))
+        let (records, camera, player) = self.unposed(id)?;
+        let records = match self.poses.get(&id) {
+            Some(t) => records.iter().map(|r| r.posed(t)).collect(),
+            None => records,
+        };
+        Some((records, camera, player))
     }
 
     /// Object `id`'s bounds in the frame last drawn, as drawn: [x0, y0, x1, y1], pixels of the
@@ -640,11 +714,12 @@ impl Projector {
         })
     }
 
-    /// Object `id`'s records in the frame last drawn, unposed, and that frame's camera and player.
+    /// Object `id`'s records in the frame last drawn, as drawn but unposed (live, its hidden
+    /// parts left out), and that frame's camera and player.
     fn unposed(&self, id: u32) -> Option<(Vec<Record>, Camera, &Player)> {
         let (frame, owners) = self.held.as_ref()?;
         let player = &self.shown.as_ref()?.player;
-        let records: Vec<Record> = runs(owners, frame.records.len()).filter(|&(_, o)| o == id).map(|(k, _)| frame.records[k]).collect();
+        let records: Vec<Record> = parts(owners, frame.records.len()).filter(|&(_, o, _)| o == id).filter_map(|(k, _, part)| self.live.record(&frame.records[k], id, part)).collect();
         (!records.is_empty()).then(|| (records, Camera::new(&frame.view), player))
     }
 
@@ -764,8 +839,63 @@ impl Projector {
         Camera::new(&self.seen.as_ref()?.0).to_pixels(p)
     }
 
-    /// Let every pose go, and the stop shown.
+    /// Draw object `id`'s part `part` from a live path in scene units, with its record's paint,
+    /// widths and place in the order (and its pose), until `reset`: control points (float64 x,
+    /// y, z; four per curve) and subpaths (u32 first curve, end curve, closed, 0). Each call
+    /// sets it again, in place while it fits. No curves and no subpaths: the part draws nothing.
+    /// Its curves.
+    #[cfg_attr(not(feature = "web"), allow(dead_code))] // the page's (`web`)
+    pub(crate) fn live_path(&mut self, id: u32, part: u32, points: &[u8], subpaths: &[u8]) -> Result<u32, String> {
+        let t = self.shown.as_mut().ok_or("no take yet")?;
+        let key = self.live.key(id, part);
+        let count = if points.is_empty() && subpaths.is_empty() { 0 } else { t.player.set_path(key, points, subpaths)? };
+        self.live.shapes.insert((id, part), LiveShape { key, count, rows: 0 });
+        self.drawn = None;
+        Ok(count)
+    }
+
+    /// Draw object `id`'s part `part` from a live mesh in scene units, until `reset`: f32
+    /// points (x, y, z), normals (x, y, z) and uvs (u, v); its triangles (none: the same mesh,
+    /// its vertices written in place), `outline` and `block` as a recorded mesh's; RGBA rows,
+    /// one per vertex (none: its record's own). Its raster count.
+    #[cfg_attr(not(feature = "web"), allow(dead_code))] // the page's (`web`)
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn live_mesh(&mut self, id: u32, part: u32, points: &[f32], normals: &[f32], uvs: &[f32], triangles: &[u32], outline: u32, block: u32, rows: &[f32]) -> Result<u32, String> {
+        let t = self.shown.as_mut().ok_or("no take yet")?;
+        let key = self.live.key(id, part);
+        let count = t.player.set_mesh(key, points, normals, uvs, triangles, outline, block)?;
+        let rows = if rows.is_empty() {
+            0
+        } else {
+            t.player.set_rows(key + 1, rows)?;
+            key + 1
+        };
+        self.live.shapes.insert((id, part), LiveShape { key, count, rows });
+        self.drawn = None;
+        Ok(count)
+    }
+
+    /// Hide object `id`'s part `part` (one its live drawing doesn't use), or show it again,
+    /// until `reset`.
+    #[cfg_attr(not(feature = "web"), allow(dead_code))] // the page's (`web`)
+    pub(crate) fn live_hide(&mut self, id: u32, part: u32, hidden: bool) {
+        let changed = if hidden { self.live.hidden.insert((id, part)) } else { self.live.hidden.remove(&(id, part)) };
+        if changed {
+            self.drawn = None;
+        }
+    }
+
+    /// Let every pose go, the stop shown, and the live parts: the objects drawn as the film has
+    /// them.
     pub(crate) fn reset(&mut self) {
+        if !self.live.is_empty() {
+            let keys: Vec<u64> = self.live.shapes.values().flat_map(|s| [s.key, s.key + 1]).collect();
+            if let Some(t) = self.shown.as_mut() {
+                t.player.evict(&keys);
+            }
+            self.live = Live::default();
+            self.drawn = None;
+        }
         if !self.poses.is_empty() || self.stop.is_some() {
             self.poses.clear();
             self.stop = None;
@@ -974,7 +1104,7 @@ mod tests {
         assert_eq!(&t.shots[0].owners[..], [[1, 1, 7]]);
         let views = t.views(At::Line(0)).unwrap();
         let owners = t.shots[0].owners.clone();
-        hold(&mut p.held, &p.poses, (&views[..]).into(), owners.clone());
+        hold(&mut p.held, &p.poses, &p.live, (&views[..]).into(), owners.clone());
         assert_eq!(p.objects(), [7]);
         assert_eq!(p.bounds(7), Some([22.0, 26.0, 42.0, 38.0]), "its box, and 2 pixels of reach");
         assert_eq!((p.pick(32.0, 32.0), p.pick(32.0, 20.0), p.pick(3.0, 3.0)), (Some(7), None, None));
@@ -985,7 +1115,7 @@ mod tests {
         let b = p.bounds(7).unwrap();
         assert!([b[0] - 22.0, b[1] - 14.0, b[2] - 42.0, b[3] - 50.0].iter().all(|d| d.abs() < 1e-3), "{b:?}");
         assert_eq!(p.pick(32.0, 18.0), Some(7));
-        let drawn = hold(&mut p.held, &p.poses, (&views[..]).into(), owners);
+        let drawn = hold(&mut p.held, &p.poses, &p.live, (&views[..]).into(), owners);
         let m1 = |k: usize| -> [f32; 12] { bytemuck::pod_read_unaligned(&bytemuck::bytes_of(&drawn[0].records[k])[64..112]) };
         assert_eq!(m1(0), I, "the other record is as it was");
         // clockwise on the screen (rows down) is clockwise in the world: x goes to -y, doubled
@@ -995,7 +1125,7 @@ mod tests {
         p.reset();
         assert!(p.spin(7, [40.0 * std::f32::consts::FRAC_PI_2, 0.0], None, &[]));
         let owners = t_owners(&p);
-        let drawn = hold(&mut p.held, &p.poses, (&views[..]).into(), owners);
+        let drawn = hold(&mut p.held, &p.poses, &p.live, (&views[..]).into(), owners);
         let m: [f32; 12] = bytemuck::pod_read_unaligned(&bytemuck::bytes_of(&drawn[0].records[1])[64..112]);
         assert!([m[8] + 1.0, m[2] - 1.0, m[5] - 1.0].iter().all(|d| d.abs() < 1e-5), "x goes to -z, z to x: {m:?}");
         p.reset();
@@ -1031,7 +1161,7 @@ mod tests {
         let views = t.views(At::Line(0)).unwrap();
         p.seen = Some((views[0].view.clone(), 0));
         let owners = t.shots[0].owners.clone();
-        hold(&mut p.held, &p.poses, (&views[..]).into(), owners);
+        hold(&mut p.held, &p.poses, &p.live, (&views[..]).into(), owners);
         p
     }
 
@@ -1090,6 +1220,79 @@ mod tests {
         let s = p.to_scene(40.0, 24.0, 0.0).unwrap();
         assert!((s[0] - 0.25).abs() < 1e-5 && (s[1] - 0.25).abs() < 1e-5 && s[2] == 0.0, "{s:?}");
         assert_eq!(p.to_pixels([0.25, 0.25, 0.0]), Some([40.0, 24.0]));
+    }
+
+    /// A rectangle about (cx, cy), half `x` by `y` units across, as a path's control points (four
+    /// straight curves) and its one closed subpath.
+    fn rectangle(cx: f64, cy: f64, x: f64, y: f64) -> (Vec<u8>, Vec<u8>) {
+        let c = [[cx - x, cy - y], [cx + x, cy - y], [cx + x, cy + y], [cx - x, cy + y]];
+        let points: Vec<[f64; 3]> = (0..4).flat_map(|i| [0.0, 1.0, 2.0, 3.0].map(|t| [0, 1].map(|k| c[i][k] + t / 3.0 * (c[(i + 1) % 4][k] - c[i][k])))).map(|[x, y]| [x, y, 0.0]).collect();
+        (bytemuck::cast_slice(&points).to_vec(), bytemuck::cast_slice(&[[0u32, 4, 1, 0]]).to_vec())
+    }
+
+    /// A filled path's record (key) placed by `m1`, as the take carries it.
+    fn filled(key: u64, m1: [f32; 12]) -> Vec<u8> {
+        let mut r = placed(key, m1);
+        r[160..176].copy_from_slice(bytemuck::cast_slice(&[0.2f32, 0.4, 0.6, 1.0]));
+        r
+    }
+
+    /// A page draws an object's part from a live path: in its record's paint and place in the
+    /// order, posed with the object, found by the pointer as drawn; a part may be hidden; a reset
+    /// brings back the film's drawing and lets the live shapes go.
+    #[test]
+    fn live_parts_are_drawn_found_hidden_and_reset() {
+        let mut w = Writer::default();
+        w.start(64, 64, 30.0);
+        let (small, closed) = rectangle(0.0, 0.0, 0.25, 0.125); // part 0, placed at half: pixels 28..36 across, 30..34 down
+        let (corner, _) = rectangle(0.75, -0.75, 0.125, 0.125); // part 1: 52..60 across, 52..60 down
+        w.path(1, &small, &closed, [0.0; 6]);
+        w.path(2, &corner, &closed, [0.0; 6]);
+        w.points(3, &corners(0.9, 0.9));
+        w.owners(&[[1, 2, 7]]);
+        let half = [0.5, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        w.frame(bytemuck::cast_slice(&flat_view()), &[placed(3, I), filled(1, half), filled(2, I)].concat(), 1, &[]);
+        let mut p = holding(&mut w);
+        let film = p.shown.as_mut().unwrap().views(At::Line(0)).unwrap();
+        let owners = t_owners(&p);
+        let near = |b: Option<[f32; 4]>, want: [f32; 4]| b.is_some_and(|b| b.iter().zip(want).all(|(x, y)| (x - y).abs() < 1e-3));
+        assert!(near(p.bounds(7), [26.0, 28.0, 62.0, 62.0]), "{:?}", p.bounds(7));
+        // part 0 drawn as a square a unit across (16..48 both ways): the pointer finds it at once
+        let (square, _) = rectangle(0.0, 0.0, 0.5, 0.5);
+        assert_eq!(p.live_path(7, 0, &square, &closed), Ok(4));
+        assert!(near(p.bounds(7), [14.0, 14.0, 62.0, 62.0]), "{:?}", p.bounds(7));
+        assert_eq!((p.pick(18.0, 18.0), p.pick(10.0, 10.0)), (Some(7), None));
+        let drawn = hold(&mut p.held, &p.poses, &p.live, (&film[..]).into(), owners.clone());
+        let bytes = |r: &Record| bytemuck::bytes_of(r).to_vec();
+        let (live, was) = (bytes(&drawn[0].records[1]), bytes(&film[0].records[1]));
+        assert_eq!(drawn[0].records.len(), 3);
+        assert_eq!(live[..8], (LIVE | 2).to_le_bytes(), "its own shape, in the record's place");
+        assert_eq!(live[64..112], *bytemuck::cast_slice::<f32, u8>(&I), "in scene units, not placed as the record was");
+        assert_eq!(live[160..256], was[160..256], "with the record's paint");
+        assert_eq!(live[260..264], 4f32.to_le_bytes(), "whole");
+        assert_eq!(bytes(&drawn[0].records[0]), bytes(&film[0].records[0]));
+        // set again, it changes in place; posed, it moves
+        let (wide, _) = rectangle(0.0, 0.0, 0.5, 0.25);
+        assert_eq!(p.live_path(7, 0, &wide, &closed), Ok(4));
+        assert!(p.pose(7, [10.0, 0.0], 0.0, 1.0, None, &[]));
+        assert!(near(p.bounds(7), [24.0, 22.0, 72.0, 62.0]), "{:?}", p.bounds(7));
+        // hidden parts are neither drawn nor found
+        p.live_hide(7, 1, true);
+        assert!(near(p.bounds(7), [24.0, 22.0, 60.0, 42.0]), "{:?}", p.bounds(7));
+        let drawn = hold(&mut p.held, &p.poses, &p.live, (&film[..]).into(), owners.clone());
+        assert_eq!(drawn[0].records.len(), 2);
+        assert_eq!(bytemuck::bytes_of(&drawn[0].records[1])[..8], (LIVE | 2).to_le_bytes());
+        assert_eq!(p.live_path(7, 0, &[], &[]), Ok(0), "no curves: nothing drawn");
+        assert_eq!((p.objects(), p.pick(32.0, 32.0), p.bounds(7)), (vec![], None, None));
+        p.live_hide(7, 1, false);
+        assert_eq!(p.objects(), [7]);
+        assert_eq!(p.live_path(7, 0, &wide, &closed), Ok(4), "the same key, its room kept");
+        // a reset lets it all go
+        p.reset();
+        assert!(!p.shown.as_ref().unwrap().player.has(LIVE | 2));
+        assert!(near(p.bounds(7), [26.0, 28.0, 62.0, 62.0]), "{:?}", p.bounds(7));
+        let drawn = hold(&mut p.held, &p.poses, &p.live, (&film[..]).into(), owners);
+        assert!(drawn[0].records.iter().zip(&film[0].records).all(|(a, b)| bytes(a) == bytes(b)));
     }
 
     /// The stream is read whole however it is cut: notes come with the number of the take they

@@ -1171,7 +1171,31 @@ impl Player {
         self.takes.three_d
     }
 
-    /// Let every pose go, and a stop shown.
+    /// Draw object `id`'s part `part` from a live path, until `reset` (see
+    /// `Projector::live_path`). Its curves.
+    #[cfg(feature = "web")]
+    pub(crate) fn live_path(&mut self, id: u32, part: u32, points: &[u8], subpaths: &[u8]) -> Result<u32, String> {
+        self.due = true;
+        self.takes.live_path(id, part, points, subpaths)
+    }
+
+    /// Draw object `id`'s part `part` from a live mesh, until `reset` (see
+    /// `Projector::live_mesh`). Its raster count.
+    #[cfg(feature = "web")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn live_mesh(&mut self, id: u32, part: u32, points: &[f32], normals: &[f32], uvs: &[f32], triangles: &[u32], outline: u32, block: u32, rows: &[f32]) -> Result<u32, String> {
+        self.due = true;
+        self.takes.live_mesh(id, part, points, normals, uvs, triangles, outline, block, rows)
+    }
+
+    /// Hide object `id`'s part `part`, or show it again, until `reset`.
+    #[cfg(feature = "web")]
+    pub(crate) fn live_hide(&mut self, id: u32, part: u32, hidden: bool) {
+        self.due = true;
+        self.takes.live_hide(id, part, hidden);
+    }
+
+    /// Let every pose go, a stop shown, and the live parts.
     #[cfg(feature = "web")]
     pub(crate) fn reset(&mut self) {
         self.due = true;
