@@ -73,8 +73,22 @@ export interface Player {
   is3d(): boolean;
   /** Shows object `id`'s stop `index` instead of the film's frame; none: the film's frame. */
   stop(id: number, index?: number): boolean;
-  /** Lets every pose and a stop shown go. */
+  /** Lets every pose, a stop shown, and the live parts go: the objects drawn as the film has them. */
   reset(): void;
+  /** Draws part `part` (its records in order, from 0) of object `id` from cubic Béziers in scene
+   * units until `reset()`: `points` is x, y, z of 4 control points per cubic; `subpaths` is
+   * `[first, end, closed, 0]` per subpath (cubic indices). It keeps its record's paint, draw order
+   * and pose; `pick()` and `bounds()` see it as drawn. Empty arrays: the part draws nothing.
+   * Returns its cubics; throws for a broken path. */
+  livePath(id: number, part: number, points: Float64Array, subpaths: Uint32Array): number;
+  /** Hides or shows part `part` of object `id` (a part its live drawing doesn't use), until
+   * `reset()`. */
+  liveHide(id: number, part: number, hidden: boolean): void;
+  /** Draws part `part` of object `id` from a mesh in scene units until `reset()`: per vertex x, y,
+   * z `points` and `normals` and u, v `uvs`; `triangles` (empty: the same mesh, its vertices
+   * rewritten in place), `outline` and `block` as a recorded mesh's; RGBA `rows` per vertex
+   * (empty: the record's own). Returns its raster count. */
+  liveMesh(id: number, part: number, points: Float32Array, normals: Float32Array, uvs: Float32Array, triangles: Uint32Array, outline: number, block: number, rows: Float32Array): number;
   /** Canvas pixels to the scene, on its plane at height `z` (0 if none): `[x, y, z]`. */
   toScene(x: number, y: number, z?: number): Float32Array | undefined;
   /** A scene point (z 0 if none) to canvas pixels: `[x, y]`. */
