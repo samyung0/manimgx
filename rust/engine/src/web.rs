@@ -245,6 +245,13 @@ impl Player {
         self.player.pick(x, y)
     }
 
+    /// Every interactive object at (x, y), pixels from the canvas's top left, topmost first
+    /// (each as `pick` finds it): a page that can't hold the topmost takes the next.
+    #[wasm_bindgen(js_name = pickAll)]
+    pub fn pick_all(&self, x: f64, y: f64) -> Vec<u32> {
+        self.player.pick_all(x, y)
+    }
+
     /// Object `id`'s bounds in the frame shown, as drawn (posed): [x0, y0, x1, y1], pixels from
     /// the canvas's top left; none if it isn't in that frame.
     pub fn bounds(&self, id: u32) -> Option<Vec<f32>> {
@@ -361,6 +368,25 @@ impl Player {
         self.player.live_mesh(id, part, points, normals, uvs, triangles, outline, block, rows).map_err(error)
     }
 
+    /// Colour part `part` of tagged object `id`, drawn from a live path, by subpath, until
+    /// `reset()`: `fill` and `stroke` RGBA rows, one per subpath in order (NaN: the part's own;
+    /// a subpath past the rows takes the part's own colours). Each subpath draws as a record
+    /// of its own in the part's place; a new `livePath` keeps the rows, and new rows keep the
+    /// path. Empty rows: one paint again. The Paper theme turns them as it does the film's.
+    #[wasm_bindgen(js_name = liveColors)]
+    pub fn live_colors(&mut self, id: u32, part: u32, fill: &[f32], stroke: &[f32]) -> Result<(), JsError> {
+        self.player.live_colors(id, part, fill, stroke).map_err(error)
+    }
+
+    /// Restyle part `part` of tagged object `id`, until `reset()`: `values` fill RGBA, stroke
+    /// RGBA and stroke width in scene units (nine), each NaN its record's own. A paint given any
+    /// value is one colour, its rows (a gradient) let go. Empty: its own style again. The Paper
+    /// theme turns these colours as it does the film's; `pick` and `bounds` see the width.
+    #[wasm_bindgen(js_name = liveStyle)]
+    pub fn live_style(&mut self, id: u32, part: u32, values: &[f32]) -> Result<(), JsError> {
+        self.player.live_style(id, part, values).map_err(error)
+    }
+
     /// Hide part `part` of tagged object `id` (one its live drawing doesn't use), or show it
     /// again, until `reset()`.
     #[wasm_bindgen(js_name = liveHide)]
@@ -368,7 +394,8 @@ impl Player {
         self.player.live_hide(id, part, hidden);
     }
 
-    /// Let every pose go, a stop shown, and the live parts (`livePath`, `liveMesh`, `liveHide`):
+    /// Let every pose go, a stop shown, and the live parts (`livePath`, `liveMesh`, `liveHide`,
+    /// `liveColors`, `liveStyle`):
     /// the objects drawn as the film has them.
     pub fn reset(&mut self) {
         self.player.reset();

@@ -2837,8 +2837,14 @@ impl Player {
         if points.iter().flatten().any(|x| !x.is_finite()) {
             return Err("a path's control points are finite".into());
         }
-        let (centroid, area) = centroid_area(&points);
-        Ok(self.store.set_path(key, &points, &ranges, centroid, area))
+        Ok(self.set_points(key, &points, &ranges))
+    }
+
+    /// Path `key` set to checked control points and subpaths (`set_path`'s). Its curves.
+    #[cfg(feature = "player")]
+    pub(crate) fn set_points(&mut self, key: u64, points: &[[f64; 3]], ranges: &[[u32; 4]]) -> u32 {
+        let (centroid, area) = centroid_area(points);
+        self.store.set_path(key, points, ranges, centroid, area)
     }
 
     /// Mesh `key` (a live mesh) from f32 points (x, y, z), normals (x, y, z) and uvs (u, v):
@@ -3024,6 +3030,30 @@ impl Record {
         (out.key1, out.key2, out.m1, out.m2) = (key, 0, IDENTITY, [[0.0; 4]; 3]);
         out.params[0] = 0.0;
         out.params[1] = count as f32;
+        out
+    }
+
+    /// It restyled by the page (`liveStyle`, a live part's row): fill and stroke RGBA and stroke
+    /// width (scene units), each NaN kept as it is. A paint given any value is one colour, its
+    /// rows (a gradient, or a mesh's per vertex) and its tween's second paint let go.
+    pub(crate) fn restyled(&self, fill: [f32; 4], stroke: [f32; 4], width: f32) -> Record {
+        let mut out = *self;
+        let set = |color: &mut [f32; 4], rows: &mut u64, color2: &mut [f32; 4], rows2: &mut u64, new: [f32; 4]| {
+            if new.iter().all(|v| v.is_nan()) {
+                return;
+            }
+            for (c, v) in color.iter_mut().zip(new) {
+                if !v.is_nan() {
+                    *c = v;
+                }
+            }
+            (*rows, *rows2, *color2) = (0, 0, *color);
+        };
+        set(&mut out.fill, &mut out.fill_rows, &mut out.fill2, &mut out.fill_rows2, fill);
+        set(&mut out.stroke, &mut out.stroke_rows, &mut out.stroke2, &mut out.stroke_rows2, stroke);
+        if !width.is_nan() {
+            out.params[2] = width;
+        }
         out
     }
 

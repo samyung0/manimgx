@@ -368,12 +368,39 @@ pub(crate) struct Projector {
 }
 
 /// Objects' parts (an object's records in a frame, in order, from 0) as the page draws them,
-/// until `reset`: each from a shape of its own, or hidden.
+/// until `reset`: each from a shape of its own, or hidden; restyled; a live path's subpaths
+/// each in a colour of its own.
 #[derive(Default)]
 struct Live {
     shapes: HashMap<(u32, u32), LiveShape>,
     hidden: HashSet<(u32, u32)>,
-    keys: u64, // live keys made
+    keys: u64,                                               // live keys made
+    paths: HashMap<(u32, u32), (Vec<[f64; 3]>, Vec<[u32; 4]>)>, // a live path's points and subpaths, for its pieces
+    styles: HashMap<(u32, u32), Style>,
+    colors: HashMap<(u32, u32), Colors>,
+}
+
+/// A part's style as the page sets it (`live_style`): fill and stroke RGBA, stroke width in
+/// scene units; NaN: the record's own.
+#[derive(Clone, Copy)]
+struct Style {
+    fill: [f32; 4],
+    stroke: [f32; 4],
+    width: f32,
+}
+
+/// The values `live_style` takes: fill RGBA, stroke RGBA, stroke width.
+pub(crate) const STYLE: usize = 9;
+
+/// A live path's colours by subpath (`live_colors`): RGBA rows (NaN: the part's own), and its
+/// pieces, a path for each subpath (`keys` the shapes made, the first `counts.len()` drawn,
+/// each of its count of curves).
+#[derive(Default)]
+struct Colors {
+    fill: Vec<[f32; 4]>,
+    stroke: Vec<[f32; 4]>,
+    keys: Vec<u64>,
+    counts: Vec<u32>,
 }
 
 /// A live part's shape in the take's player: `key` (its rows', if it has its own, `key + 1`),
@@ -391,7 +418,7 @@ const LIVE: u64 = 1 << 62;
 
 impl Live {
     fn is_empty(&self) -> bool {
-        self.shapes.is_empty() && self.hidden.is_empty()
+        self.shapes.is_empty() && self.hidden.is_empty() && self.styles.is_empty() && self.colors.is_empty()
     }
 
     /// Whether object `id`'s part `part` is drawn.
@@ -399,21 +426,45 @@ impl Live {
         !self.hidden.contains(&(id, part)) && self.shapes.get(&(id, part)).is_none_or(|s| s.count > 0)
     }
 
-    /// Record `r`, object `id`'s part `part`, as the page draws it (None: not at all).
-    fn record(&self, r: &Record, id: u32, part: u32) -> Option<Record> {
+    /// Record `r`, object `id`'s part `part`, as the page draws it, onto `out`: none (hidden),
+    /// itself or its live shape, restyled, or a record per subpath of its live path in that
+    /// subpath's colours.
+    fn records(&self, r: &Record, id: u32, part: u32, out: &mut Vec<Record>) {
         if !self.shows(id, part) {
-            return None;
+            return;
         }
-        Some(self.shapes.get(&(id, part)).map_or(*r, |s| r.live(s.key, s.count, s.rows)))
+        let shape = self.shapes.get(&(id, part));
+        let style = self.styles.get(&(id, part));
+        let styled = |r: Record| style.map_or(r, |s| r.restyled(s.fill, s.stroke, s.width));
+        match self.colors.get(&(id, part)).filter(|c| !c.counts.is_empty()) {
+            Some(c) => {
+                for (k, (&key, &count)) in c.keys.iter().zip(&c.counts).enumerate() {
+                    let row = |rows: &[[f32; 4]]| rows.get(k).copied().unwrap_or([f32::NAN; 4]);
+                    out.push(styled(r.live(key, count, 0)).restyled(row(&c.fill), row(&c.stroke), f32::NAN));
+                }
+            }
+            None => out.push(styled(shape.map_or(*r, |s| r.live(s.key, s.count, s.rows)))),
+        }
+    }
+
+    /// A new live key.
+    fn new_key(&mut self) -> u64 {
+        self.keys += 2;
+        LIVE | self.keys
     }
 
     /// The live key of object `id`'s part `part`: its own, or a new one.
     fn key(&mut self, id: u32, part: u32) -> u64 {
-        if let Some(s) = self.shapes.get(&(id, part)) {
-            return s.key;
+        match self.shapes.get(&(id, part)) {
+            Some(s) => s.key,
+            None => self.new_key(),
         }
-        self.keys += 2;
-        LIVE | self.keys
+    }
+
+    /// Every live key made that a shape may hold.
+    fn all_keys(&self) -> Vec<u64> {
+        let shapes = self.shapes.values().flat_map(|s| [s.key, s.key + 1]);
+        shapes.chain(self.colors.values().flat_map(|c| c.keys.iter().copied())).collect()
     }
 }
 
@@ -637,21 +688,23 @@ fn hold<'a>(held: &mut Option<(Frame, Owners)>, poses: &HashMap<u32, Mat34>, liv
     let frame = views.last().expect("a shot's frame").clone();
     if !poses.is_empty() || !live.is_empty() {
         let records = &mut views.to_mut().last_mut().expect("a shot's frame").records;
-        let mut hidden = Vec::new();
+        let mut owned = vec![None; records.len()];
         for (k, id, part) in parts(&owners, records.len()) {
-            match live.record(&records[k], id, part) {
-                Some(r) => records[k] = poses.get(&id).map_or(r, |t| r.posed(t)),
-                None => hidden.push(k),
+            owned[k] = Some((id, part));
+        }
+        let mut drawn = Vec::with_capacity(records.len());
+        for (r, owner) in records.iter().zip(owned) {
+            let Some((id, part)) = owner else {
+                drawn.push(*r);
+                continue;
+            };
+            let from = drawn.len();
+            live.records(r, id, part, &mut drawn);
+            if let Some(t) = poses.get(&id) {
+                drawn[from..].iter_mut().for_each(|r| *r = r.posed(t));
             }
         }
-        if !hidden.is_empty() {
-            hidden.sort_unstable();
-            let mut k = 0;
-            records.retain(|_| {
-                k += 1;
-                hidden.binary_search(&(k - 1)).is_err()
-            });
-        }
+        *records = drawn;
     }
     *held = Some((frame, owners));
     views
@@ -709,9 +762,18 @@ impl Projector {
     /// The topmost interactive object at (x, y), pixels of the frame last drawn (rows down): the
     /// last drawn whose shapes, as they show, hold the point (within their hull).
     pub(crate) fn pick(&self, x: f32, y: f32) -> Option<u32> {
-        self.objects().into_iter().rev().find(|&id| {
-            self.object(id).is_some_and(|(records, camera, player)| records.iter().any(|r| player.store.outline(&camera, r).is_some_and(|(corners, reach)| within(&corners, reach, [x, y]))))
-        })
+        self.objects().into_iter().rev().find(|&id| self.holds(id, x, y))
+    }
+
+    /// Every interactive object at (x, y), topmost first (`pick`'s, each).
+    #[cfg_attr(not(feature = "web"), allow(dead_code))] // the page's (`web`)
+    pub(crate) fn pick_all(&self, x: f32, y: f32) -> Vec<u32> {
+        self.objects().into_iter().rev().filter(|&id| self.holds(id, x, y)).collect()
+    }
+
+    /// Whether object `id`'s shapes, as they show, hold (x, y) (within their hull).
+    fn holds(&self, id: u32, x: f32, y: f32) -> bool {
+        self.object(id).is_some_and(|(records, camera, player)| records.iter().any(|r| player.store.outline(&camera, r).is_some_and(|(corners, reach)| within(&corners, reach, [x, y]))))
     }
 
     /// Object `id`'s records in the frame last drawn, as drawn but unposed (live, its hidden
@@ -719,7 +781,10 @@ impl Projector {
     fn unposed(&self, id: u32) -> Option<(Vec<Record>, Camera, &Player)> {
         let (frame, owners) = self.held.as_ref()?;
         let player = &self.shown.as_ref()?.player;
-        let records: Vec<Record> = parts(owners, frame.records.len()).filter(|&(_, o, _)| o == id).filter_map(|(k, _, part)| self.live.record(&frame.records[k], id, part)).collect();
+        let mut records = Vec::new();
+        for (k, _, part) in parts(owners, frame.records.len()).filter(|&(_, o, _)| o == id) {
+            self.live.records(&frame.records[k], id, part, &mut records);
+        }
         (!records.is_empty()).then(|| (records, Camera::new(&frame.view), player))
     }
 
@@ -850,8 +915,79 @@ impl Projector {
         let key = self.live.key(id, part);
         let count = if points.is_empty() && subpaths.is_empty() { 0 } else { t.player.set_path(key, points, subpaths)? };
         self.live.shapes.insert((id, part), LiveShape { key, count, rows: 0 });
+        if count == 0 {
+            self.live.paths.remove(&(id, part));
+        } else {
+            self.live.paths.insert((id, part), (bytemuck::pod_collect_to_vec(points), bytemuck::pod_collect_to_vec(subpaths)));
+        }
+        self.pieces(id, part);
         self.drawn = None;
         Ok(count)
+    }
+
+    /// Object `id`'s part `part` (a live path) coloured by subpath, until `reset`: RGBA `fill`
+    /// and `stroke` rows, one per subpath in order (NaN: the part's own; a subpath past the
+    /// rows takes the part's own colours), each subpath drawn as a record of its own in the
+    /// part's place, so that only the colours change, never its path. No rows: one paint again.
+    #[cfg_attr(not(feature = "web"), allow(dead_code))] // the page's (`web`)
+    pub(crate) fn live_colors(&mut self, id: u32, part: u32, fill: &[f32], stroke: &[f32]) -> Result<(), String> {
+        if !fill.len().is_multiple_of(4) || !stroke.len().is_multiple_of(4) {
+            return Err("rows are RGBA".into());
+        }
+        self.shown.as_ref().ok_or("no take yet")?;
+        if fill.is_empty() && stroke.is_empty() {
+            if let Some(c) = self.live.colors.remove(&(id, part)) {
+                self.shown.as_mut().expect("a take").player.evict(&c.keys);
+            }
+        } else {
+            let fresh = !self.live.colors.contains_key(&(id, part));
+            let c = self.live.colors.entry((id, part)).or_default();
+            (c.fill, c.stroke) = (fill.as_chunks::<4>().0.to_vec(), stroke.as_chunks::<4>().0.to_vec());
+            if fresh {
+                self.pieces(id, part);
+            }
+        }
+        self.drawn = None;
+        Ok(())
+    }
+
+    /// Object `id`'s part `part`'s pieces made again from its live path, if it is coloured by
+    /// subpath: a path for each subpath, its keys kept from before.
+    fn pieces(&mut self, id: u32, part: u32) {
+        let Some(t) = self.shown.as_mut() else { return };
+        let Some(mut c) = self.live.colors.remove(&(id, part)) else { return };
+        c.counts.clear();
+        if let Some((points, ranges)) = self.live.paths.get(&(id, part)) {
+            for (k, r) in ranges.iter().enumerate() {
+                if k == c.keys.len() {
+                    self.live.keys += 2;
+                    c.keys.push(LIVE | self.live.keys);
+                }
+                let curves = &points[4 * r[0] as usize..4 * r[1] as usize];
+                c.counts.push(t.player.set_points(c.keys[k], curves, &[[0, r[1] - r[0], r[2], 0]]));
+            }
+        }
+        self.live.colors.insert((id, part), c);
+    }
+
+    /// Object `id`'s part `part` restyled, until `reset`: `values` fill RGBA, stroke RGBA and
+    /// stroke width in scene units (`STYLE` of them), each NaN its record's own; a paint given
+    /// any value is one colour (its rows let go). No values: its own style again. The Paper
+    /// theme turns these colours as it does the film's.
+    #[cfg_attr(not(feature = "web"), allow(dead_code))] // the page's (`web`)
+    pub(crate) fn live_style(&mut self, id: u32, part: u32, values: &[f32]) -> Result<(), String> {
+        match values.len() {
+            0 => {
+                self.live.styles.remove(&(id, part));
+            }
+            STYLE => {
+                let v = |i: usize| [values[i], values[i + 1], values[i + 2], values[i + 3]];
+                self.live.styles.insert((id, part), Style { fill: v(0), stroke: v(4), width: values[8] });
+            }
+            _ => return Err(format!("a style is {STYLE} values: fill and stroke RGBA, stroke width")),
+        }
+        self.drawn = None;
+        Ok(())
     }
 
     /// Draw object `id`'s part `part` from a live mesh in scene units, with its record's paint,
@@ -896,7 +1032,7 @@ impl Projector {
     /// them.
     pub(crate) fn reset(&mut self) {
         if !self.live.is_empty() {
-            let keys: Vec<u64> = self.live.shapes.values().flat_map(|s| [s.key, s.key + 1]).collect();
+            let keys = self.live.all_keys();
             if let Some(t) = self.shown.as_mut() {
                 t.player.evict(&keys);
             }
@@ -1342,6 +1478,67 @@ mod tests {
         p.reset();
         assert!(!p.shown.as_ref().unwrap().player.has(LIVE | 2));
         assert_eq!(p.objects(), [7]);
+    }
+
+    /// A page restyles a part (fill, stroke, width; NaN keeps the record's), colours a live
+    /// path by subpath (a record each, in the part's place; new rows keep the path, a new path
+    /// keeps the rows), and finds every object under the pointer, topmost first.
+    #[test]
+    fn live_parts_are_restyled_coloured_by_subpath_and_picked_through() {
+        let mut w = Writer::default();
+        w.start(64, 64, 30.0);
+        let (square, closed) = rectangle(0.0, 0.0, 0.25, 0.25); // 24..40 both ways
+        w.path(1, &square, &closed, [0.0; 6]);
+        w.path(2, &square, &closed, [0.0; 6]);
+        w.owners(&[[0, 1, 8], [1, 1, 7]]);
+        w.frame(bytemuck::cast_slice(&flat_view()), &[filled(1, I), filled(2, I)].concat(), 1, &[]);
+        let mut p = holding(&mut w);
+        let film = p.shown.as_mut().unwrap().views(At::Line(0)).unwrap();
+        let owners = t_owners(&p);
+        assert_eq!((p.pick(32.0, 32.0), p.pick_all(32.0, 32.0), p.pick_all(4.0, 4.0)), (Some(7), vec![7, 8], vec![]));
+        let f32s = |b: &[u8]| bytemuck::cast_slice::<u8, f32>(b).to_vec();
+        let drawn = |p: &mut Projector| hold(&mut p.held, &p.poses, &p.live, (&film[..]).into(), owners.clone())[0].records.iter().map(|r| bytemuck::bytes_of(r).to_vec()).collect::<Vec<_>>();
+        // restyled: red at the record's own opacity, a stroke 0.05 units wide
+        let n = f32::NAN;
+        assert!(p.live_style(7, 0, &[1.0, 0.0]).is_err());
+        assert_eq!(p.live_style(7, 0, &[1.0, 0.0, 0.0, n, n, n, n, n, 0.05]), Ok(()));
+        let r = drawn(&mut p);
+        assert_eq!((f32s(&r[1][160..176]), f32s(&r[1][208..224])), (vec![1.0, 0.0, 0.0, 1.0], vec![1.0, 0.0, 0.0, 1.0]));
+        assert_eq!((f32s(&r[1][176..192]), f32s(&r[1][256..272])[2]), (vec![0.0; 4], 0.05));
+        assert_eq!(r[0], bytemuck::bytes_of(&film[0].records[0]), "the other object as the film has it");
+        // two squares coloured by subpath: the first green, the second the part's (red)
+        let (right, _) = rectangle(0.5, 0.0, 0.125, 0.125); // 44..52 across
+        let points = [square.clone(), right].concat();
+        let two = bytemuck::cast_slice(&[[0u32, 4, 1, 0], [4, 8, 1, 0]]).to_vec();
+        assert_eq!(p.live_colors(7, 0, &[0.0, 1.0, 0.0, n], &[]), Ok(()));
+        assert_eq!(p.live_path(7, 0, &points, &two), Ok(8));
+        let r = drawn(&mut p);
+        assert_eq!(r.len(), 3);
+        assert_eq!((f32s(&r[1][160..176]), f32s(&r[2][160..176])), (vec![0.0, 1.0, 0.0, 1.0], vec![1.0, 0.0, 0.0, 1.0]));
+        assert_eq!((f32s(&r[1][256..264]), f32s(&r[2][256..264])), (vec![0.0, 4.0], vec![0.0, 4.0]), "each its own path, whole");
+        let keys = (r[1][..8].to_vec(), r[2][..8].to_vec());
+        assert_eq!(p.pick_all(48.0, 32.0), [7]);
+        // new rows keep the pieces; a new path keeps the rows
+        assert_eq!(p.live_colors(7, 0, &[0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0], &[]), Ok(()));
+        let r = drawn(&mut p);
+        assert_eq!((r[1][..8].to_vec(), r[2][..8].to_vec()), keys);
+        assert_eq!(f32s(&r[2][160..176]), [1.0, 1.0, 0.0, 1.0]);
+        assert_eq!(p.live_path(7, 0, &square, &closed), Ok(4));
+        let r = drawn(&mut p);
+        assert_eq!((r.len(), r[1][..8].to_vec(), f32s(&r[1][160..176])), (2, keys.0.clone(), vec![0.0, 0.0, 1.0, 1.0]));
+        // no rows: one paint again, the part's own record restyled
+        assert_eq!(p.live_colors(7, 0, &[], &[]), Ok(()));
+        assert!(!p.shown.as_ref().unwrap().player.has(u64::from_le_bytes(keys.0.clone().try_into().unwrap())));
+        assert_eq!(f32s(&drawn(&mut p)[1][160..176]), [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(p.live_style(7, 0, &[]), Ok(()));
+        assert_eq!(f32s(&drawn(&mut p)[1][160..176]), [0.2, 0.4, 0.6, 1.0]);
+        // a reset lets the pieces go
+        assert_eq!(p.live_colors(7, 0, &[0.0, 1.0, 0.0, 1.0], &[]), Ok(()));
+        let key = u64::from_le_bytes(drawn(&mut p)[1][..8].try_into().unwrap());
+        assert!(p.shown.as_ref().unwrap().player.has(key));
+        p.reset();
+        assert!(!p.shown.as_ref().unwrap().player.has(key));
+        assert!(drawn(&mut p).iter().zip(&film[0].records).all(|(a, b)| a[..] == *bytemuck::bytes_of(b)));
     }
 
     /// The stream is read whole however it is cut: notes come with the number of the take they

@@ -1100,6 +1100,21 @@ impl Player {
         Some(self.object(id).and_then(|o| o.follows).unwrap_or(id))
     }
 
+    /// Every interactive object at (x, y), topmost first (a follower's leader for the
+    /// follower, once).
+    #[cfg(feature = "web")]
+    pub(crate) fn pick_all(&self, x: f64, y: f64) -> Vec<u32> {
+        let Some([x0, y0, ..]) = self.place() else { return Vec::new() };
+        let mut ids = Vec::new();
+        for id in self.takes.pick_all(x as f32 - x0, y as f32 - y0) {
+            let id = self.object(id).and_then(|o| o.follows).unwrap_or(id);
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        ids
+    }
+
     /// Object `id`'s bounds in the frame drawn last, as drawn: pixels, x0, y0, x1, y1.
     #[cfg(feature = "web")]
     pub(crate) fn bounds(&self, id: u32) -> Option<[f32; 4]> {
@@ -1186,6 +1201,21 @@ impl Player {
     pub(crate) fn live_mesh(&mut self, id: u32, part: u32, points: &[f32], normals: &[f32], uvs: &[f32], triangles: &[u32], outline: u32, block: u32, rows: &[f32]) -> Result<u32, String> {
         self.due = true;
         self.takes.live_mesh(id, part, points, normals, uvs, triangles, outline, block, rows)
+    }
+
+    /// Colour object `id`'s part `part` (a live path) by subpath, until `reset` (see
+    /// `Projector::live_colors`).
+    #[cfg(feature = "web")]
+    pub(crate) fn live_colors(&mut self, id: u32, part: u32, fill: &[f32], stroke: &[f32]) -> Result<(), String> {
+        self.due = true;
+        self.takes.live_colors(id, part, fill, stroke)
+    }
+
+    /// Restyle object `id`'s part `part`, until `reset` (see `Projector::live_style`).
+    #[cfg(feature = "web")]
+    pub(crate) fn live_style(&mut self, id: u32, part: u32, values: &[f32]) -> Result<(), String> {
+        self.due = true;
+        self.takes.live_style(id, part, values)
     }
 
     /// Hide object `id`'s part `part`, or show it again, until `reset`.

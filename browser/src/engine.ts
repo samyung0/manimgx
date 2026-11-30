@@ -50,6 +50,8 @@ export interface Player {
   objects(): EngineObject[];
   /** The topmost interactive object at (x, y) pixels (a follower's leader). */
   pick(x: number, y: number): number | undefined;
+  /** Every interactive object at (x, y) pixels, topmost first (each as `pick()` finds it). */
+  pickAll(x: number, y: number): Uint32Array;
   /** Object `id`'s bounds as drawn, `[x0, y0, x1, y1]` pixels; none if not in the frame shown. */
   bounds(id: number): Float32Array | undefined;
   /** Holds object `id` moved by (dx, dy) pixels, turned by `angle` radians (clockwise) and
@@ -84,6 +86,16 @@ export interface Player {
   /** Hides or shows part `part` of object `id` (a part its live drawing doesn't use), until
    * `reset()`. */
   liveHide(id: number, part: number, hidden: boolean): void;
+  /** Colours part `part` of object `id`, drawn from a live path, by subpath until `reset()`:
+   * `fill` and `stroke` RGBA rows, one per subpath in order (NaN: the part's own; subpaths past
+   * the rows take the part's own colours). A new `livePath()` keeps the rows and new rows keep
+   * the path. Empty rows: one paint again. Throws for rows that aren't RGBA. */
+  liveColors(id: number, part: number, fill: Float32Array, stroke: Float32Array): void;
+  /** Restyles part `part` of object `id` until `reset()`: `values` fill RGBA, stroke RGBA and
+   * stroke width in scene units (nine), each NaN its record's own; a paint given any value is
+   * one colour, its rows let go. Empty: its own style again. The Paper theme turns these
+   * colours as it does the film's. Throws for another count. */
+  liveStyle(id: number, part: number, values: Float32Array): void;
   /** Draws part `part` of object `id` from a mesh in scene units until `reset()`: per vertex x, y,
    * z `points` and `normals` and u, v `uvs`; `triangles` (empty: the same mesh, its vertices
    * rewritten in place, keeping its room), `outline` and `block` as a recorded mesh's; RGBA
