@@ -86,8 +86,11 @@ export interface Player {
   liveHide(id: number, part: number, hidden: boolean): void;
   /** Draws part `part` of object `id` from a mesh in scene units until `reset()`: per vertex x, y,
    * z `points` and `normals` and u, v `uvs`; `triangles` (empty: the same mesh, its vertices
-   * rewritten in place), `outline` and `block` as a recorded mesh's; RGBA `rows` per vertex
-   * (empty: the record's own). Returns its raster count. */
+   * rewritten in place, keeping its room), `outline` and `block` as a recorded mesh's; RGBA
+   * `rows` per vertex (empty: the record's own). It keeps its record's paint, texture (a
+   * colormap read by `uvs`), light, draw order and pose; `pick()` and `bounds()` see it as
+   * drawn. No points: the part draws nothing, its mesh kept to be rewritten in place. Returns
+   * its raster count; throws for a broken mesh. */
   liveMesh(id: number, part: number, points: Float32Array, normals: Float32Array, uvs: Float32Array, triangles: Uint32Array, outline: number, block: number, rows: Float32Array): number;
   /** Canvas pixels to the scene, on its plane at height `z` (0 if none): `[x, y, z]`. */
   toScene(x: number, y: number, z?: number): Float32Array | undefined;

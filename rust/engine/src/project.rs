@@ -854,15 +854,22 @@ impl Projector {
         Ok(count)
     }
 
-    /// Draw object `id`'s part `part` from a live mesh in scene units, until `reset`: f32
-    /// points (x, y, z), normals (x, y, z) and uvs (u, v); its triangles (none: the same mesh,
-    /// its vertices written in place), `outline` and `block` as a recorded mesh's; RGBA rows,
-    /// one per vertex (none: its record's own). Its raster count.
+    /// Draw object `id`'s part `part` from a live mesh in scene units, with its record's paint,
+    /// texture, light and place in the order (and its pose), until `reset`: f32 points (x, y,
+    /// z), normals (x, y, z) and uvs (u, v); its triangles (none: the same mesh, its vertices
+    /// written in place), `outline` and `block` as a recorded mesh's; RGBA rows, one per
+    /// vertex (none: its record's own). No points: the part draws nothing (its mesh kept, to
+    /// be written in place again). Its raster count.
     #[cfg_attr(not(feature = "web"), allow(dead_code))] // the page's (`web`)
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn live_mesh(&mut self, id: u32, part: u32, points: &[f32], normals: &[f32], uvs: &[f32], triangles: &[u32], outline: u32, block: u32, rows: &[f32]) -> Result<u32, String> {
         let t = self.shown.as_mut().ok_or("no take yet")?;
         let key = self.live.key(id, part);
+        if points.is_empty() {
+            self.live.shapes.insert((id, part), LiveShape { key, count: 0, rows: 0 });
+            self.drawn = None;
+            return Ok(0);
+        }
         let count = t.player.set_mesh(key, points, normals, uvs, triangles, outline, block)?;
         let rows = if rows.is_empty() {
             0
@@ -1293,6 +1300,48 @@ mod tests {
         assert!(near(p.bounds(7), [26.0, 28.0, 62.0, 62.0]), "{:?}", p.bounds(7));
         let drawn = hold(&mut p.held, &p.poses, &p.live, (&film[..]).into(), owners);
         assert!(drawn[0].records.iter().zip(&film[0].records).all(|(a, b)| bytes(a) == bytes(b)));
+    }
+
+    /// A unit square about (cx, cy), half `h` across, as a live mesh: f32 points, normals and uvs
+    /// of its four corners, and its two triangles.
+    fn square(cx: f32, cy: f32, h: f32) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<u32>) {
+        let points = vec![cx - h, cy - h, 0.0, cx + h, cy - h, 0.0, cx + h, cy + h, 0.0, cx - h, cy + h, 0.0];
+        (points, [0.0, 0.0, 1.0].repeat(4), vec![0.0; 8], vec![0, 1, 2, 0, 2, 3])
+    }
+
+    /// A page draws an object's part from a live mesh as it does from a live path: in its
+    /// record's place, found by the pointer as drawn; written again in place (no triangles), it
+    /// keeps its room; no points draws nothing; a reset lets it go.
+    #[test]
+    fn live_meshes_are_drawn_in_place_found_and_reset() {
+        let mut w = Writer::default();
+        w.start(64, 64, 30.0);
+        let (small, closed) = rectangle(0.0, 0.0, 0.25, 0.125);
+        let (corner, _) = rectangle(0.75, -0.75, 0.125, 0.125); // part 1: 52..60 across, 52..60 down
+        w.path(1, &small, &closed, [0.0; 6]);
+        w.path(2, &corner, &closed, [0.0; 6]);
+        w.owners(&[[0, 2, 7]]);
+        w.frame(bytemuck::cast_slice(&flat_view()), &[filled(1, I), filled(2, I)].concat(), 1, &[]);
+        let mut p = holding(&mut w);
+        let near = |b: Option<[f32; 4]>, want: [f32; 4]| b.is_some_and(|b| b.iter().zip(want).all(|(x, y)| (x - y).abs() < 1e-3));
+        p.live_hide(7, 1, true);
+        // part 0 a square a unit across (16..48 both ways), then moved right in place
+        let (points, normals, uvs, triangles) = square(0.0, 0.0, 0.5);
+        assert_eq!(p.live_mesh(7, 0, &points, &normals, &uvs, &triangles, 0, 0, &[]), Ok(2));
+        assert!(near(p.bounds(7), [14.0, 14.0, 50.0, 50.0]), "{:?}", p.bounds(7));
+        assert_eq!((p.pick(18.0, 18.0), p.pick(10.0, 10.0)), (Some(7), None));
+        let (moved, ..) = square(0.25, 0.0, 0.5);
+        assert_eq!(p.live_mesh(7, 0, &moved, &normals, &uvs, &[], 0, 0, &[]), Ok(2));
+        assert!(near(p.bounds(7), [22.0, 14.0, 58.0, 50.0]), "{:?}", p.bounds(7));
+        assert!(p.live_mesh(7, 0, &moved[..9], &normals[..9], &uvs[..6], &[], 0, 0, &[]).is_err(), "in place keeps its count");
+        // no points: nothing drawn, the mesh kept to be written in place again
+        assert_eq!(p.live_mesh(7, 0, &[], &[], &[], &[], 0, 0, &[]), Ok(0));
+        assert_eq!((p.objects(), p.bounds(7)), (vec![], None));
+        assert_eq!(p.live_mesh(7, 0, &points, &normals, &uvs, &[], 0, 0, &[]), Ok(2));
+        assert!(near(p.bounds(7), [14.0, 14.0, 50.0, 50.0]), "{:?}", p.bounds(7));
+        p.reset();
+        assert!(!p.shown.as_ref().unwrap().player.has(LIVE | 2));
+        assert_eq!(p.objects(), [7]);
     }
 
     /// The stream is read whole however it is cut: notes come with the number of the take they

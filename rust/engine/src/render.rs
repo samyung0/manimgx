@@ -3699,6 +3699,103 @@ mod live_contract {
     }
 }
 
+#[cfg(all(test, feature = "player"))]
+mod live_mesh_contract {
+    use super::*;
+
+    const LIVE: u64 = 1 << 62;
+
+    /// A grid of n × n cells over [-0.75, 0.75]², z = `height`(x, y): f32 points, normals (up),
+    /// uvs, and two triangles a cell (as a live surface sends them).
+    fn grid(n: u32, height: impl Fn(f32, f32) -> f32) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<u32>) {
+        let (mut points, mut normals, mut uvs, mut triangles) = (vec![], vec![], vec![], vec![]);
+        for i in 0..=n {
+            for j in 0..=n {
+                let (x, y) = (-0.75 + 1.5 * i as f32 / n as f32, -0.75 + 1.5 * j as f32 / n as f32);
+                points.extend([x, y, height(x, y)]);
+                normals.extend([0.0, 0.0, 1.0]);
+                uvs.extend([0.0, 0.0]);
+            }
+        }
+        for i in 0..n {
+            for j in 0..n {
+                let a = i * (n + 1) + j;
+                triangles.extend([a, a + n + 1, a + n + 2, a, a + n + 2, a + 1]);
+            }
+        }
+        (points, normals, uvs, triangles)
+    }
+
+    /// A live mesh written again with no triangles keeps its place and room (nothing dead),
+    /// its bounds following its vertices; one of another count is refused in place.
+    #[test]
+    fn a_live_mesh_is_written_in_place() {
+        let mut p = Player::new(8, 8, 1);
+        let (points, normals, uvs, triangles) = grid(4, |_, _| 0.0);
+        assert_eq!(p.set_mesh(LIVE, &points, &normals, &uvs, &triangles, 0, 0), Ok(32));
+        let base = p.store.shapes[&LIVE].base;
+        let (raised, ..) = grid(4, |x, _| x);
+        assert_eq!(p.set_mesh(LIVE, &raised, &normals, &uvs, &[], 0, 0), Ok(32));
+        let s = &p.store.shapes[&LIVE];
+        assert_eq!((s.base, p.store.dead), (base, 0));
+        assert!((s.lo[2] + 0.75).abs() < 1e-6 && (s.hi[2] - 0.75).abs() < 1e-6, "{:?} {:?}", s.lo, s.hi);
+        assert_eq!(p.store.vertices[base as usize + 24][2], 0.75, "the last vertex raised");
+        assert!(p.set_mesh(LIVE, &raised[..9], &normals[..9], &uvs[..6], &[], 0, 0).is_err());
+    }
+
+    /// A record drawing a live mesh draws what the same mesh recorded draws, pixel for pixel;
+    /// so again after its vertices were written elsewhere and back in place.
+    #[test]
+    fn a_live_record_draws_as_the_recorded_mesh() {
+        fn image(p: &mut Player, gpu: &mut Gpu, record: Record) -> Vec<u8> {
+            let mut view = vec![0.0; VIEW_LENGTH];
+            for at in [0, 16] {
+                for i in 0..4 {
+                    view[at + i * 5] = 1.0;
+                }
+            }
+            view[32..36].copy_from_slice(&[64.0, 64.0, 32.0, 1.0]);
+            view[42] = 1.0;
+            let frames = [Frame { key: 0, width: 64, height: 64, view, records: vec![record] }];
+            let (mut encoder, ..) = p.encode(gpu, &frames).unwrap();
+            let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 64 * 64 * 4, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo { texture: p.targets.as_ref().unwrap().frame.color.texture(), mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: Some(64) } },
+                wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+            );
+            gpu.queue.submit(Some(encoder.finish()));
+            buffer.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
+            gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            buffer.slice(..).get_mapped_range().unwrap().to_vec()
+        }
+        let f64s = |v: &[f32]| v.iter().flat_map(|&x| f64::from(x).to_le_bytes()).collect::<Vec<u8>>();
+        with_gpu(|gpu| {
+            let (points, normals, uvs, triangles) = grid(6, |x, y| 0.3 * x * y);
+            let mut reference = Player::new(64, 64, 4);
+            reference.add_mesh(5, &f64s(&points), &f64s(&uvs), &f64s(&normals), bytemuck::cast_slice(&triangles), 0, 0).unwrap();
+            let paint = [0.2, 0.6, 0.4, 1.0];
+            let expected = image(&mut reference, gpu, Record::filled(5, 72, IDENTITY, paint));
+            assert!(expected.chunks_exact(4).any(|pixel| pixel[..3] != [0, 0, 0]));
+            // the film's record: another mesh, placed at half
+            let mut p = Player::new(64, 64, 4);
+            let (small, small_normals, small_uvs, small_triangles) = grid(1, |_, _| 0.0);
+            p.add_mesh(6, &f64s(&small), &f64s(&small_uvs), &f64s(&small_normals), bytemuck::cast_slice(&small_triangles), 0, 0).unwrap();
+            let placed = [[0.5, 0.0, 0.0, 0.0], [0.0, 0.5, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+            let film = Record::filled(6, 2, placed, paint);
+            assert_ne!(image(&mut p, gpu, film), expected);
+            let count = p.set_mesh(LIVE, &points, &normals, &uvs, &triangles, 0, 0).unwrap();
+            assert_eq!(image(&mut p, gpu, film.live(LIVE, count, 0)), expected);
+            let (flat, ..) = grid(6, |x, _| 0.5 * x);
+            p.set_mesh(LIVE, &flat, &normals, &uvs, &[], 0, 0).unwrap();
+            assert_ne!(image(&mut p, gpu, film.live(LIVE, count, 0)), expected);
+            p.set_mesh(LIVE, &points, &normals, &uvs, &[], 0, 0).unwrap();
+            assert_eq!(image(&mut p, gpu, film.live(LIVE, count, 0)), expected);
+        })
+        .unwrap();
+    }
+}
+
 #[cfg(test)]
 mod paper {
     use super::*;

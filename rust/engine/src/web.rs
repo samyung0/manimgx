@@ -351,7 +351,10 @@ impl Player {
     /// Draw part `part` of tagged object `id` from this mesh in scene units, until `reset()`:
     /// `points` and `normals` x, y, z and `uvs` u, v per vertex; `triangles` (empty: the same
     /// mesh, its vertices written in place), `outline` and `block` as a recorded mesh's; `rows`
-    /// RGBA per vertex (empty: its record's own colors). Its raster count.
+    /// RGBA per vertex (empty: its record's own colors). It keeps its record's paint, texture
+    /// (a colormap read by `uvs`), light, place in the draw order and pose. Empty `points`: the
+    /// part draws nothing, its mesh kept to be written in place again. `pick`, `bounds` and
+    /// `toCanvas`-based handles see it as drawn. Its raster count.
     #[wasm_bindgen(js_name = liveMesh)]
     #[allow(clippy::too_many_arguments)]
     pub fn live_mesh(&mut self, id: u32, part: u32, points: &[f32], normals: &[f32], uvs: &[f32], triangles: &[u32], outline: u32, block: u32, rows: &[f32]) -> Result<u32, JsError> {
