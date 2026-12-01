@@ -58,6 +58,12 @@ fn row(first: u32, second: u32, k: u32, m: f32) -> vec4<f32> {
     return mix_rgba(row_at(first + k), row_at(second + k), m);
 }
 
+// A row-painted color at the opacity a restyle gave its paint: the paint's alpha, below -1 where
+// a solid color's is -1, carries it as -2 - opacity (`Record::restyled`).
+fn restyled(c: vec4<f32>, paint: vec4<f32>) -> vec4<f32> {
+    return select(c, vec4<f32>(c.rgb, -2.0 - paint.a), paint.a < -1.5);
+}
+
 // A gradient of `count` rows at t along its axis (clamped to [0, 1]): its stops evenly spaced.
 fn stops(first: u32, second: u32, count: u32, m: f32, t: f32) -> vec4<f32> {
     let x = clamp(t, 0.0, 1.0) * f32(count - 1u);

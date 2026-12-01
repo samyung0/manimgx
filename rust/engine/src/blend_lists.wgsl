@@ -106,7 +106,7 @@ fn fs_stroke_append(in: Stroked, @builtin(sample_mask) mask: u32, @builtin(sampl
 
 @fragment
 fn fs_stroke_gradient_append(in: Stroked, @builtin(sample_mask) mask: u32, @builtin(sample_index) sample: u32) {
-    let c = gradient(in.i, brush_of(in.i).z, brush2_of(in.i).y, brush_of(in.i).w, in.t, extra_of(in.i).y);
+    let c = restyled(gradient(in.i, brush_of(in.i).z, brush2_of(in.i).y, brush_of(in.i).w, in.t, extra_of(in.i).y), in.color);
     append(in.i, in.position, slopes(in.position), mask, sample, c, 3u, true);
 }
 

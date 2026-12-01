@@ -150,6 +150,11 @@ pub(crate) struct Record {
 }
 const _: () = assert!(size_of::<Record>() == crate::take::RECORD);
 
+/// A record's second paint when the page restyled it to an opacity alone: its colours (and
+/// rows) kept at its paint's alpha (`Record::restyled`).
+#[cfg(feature = "player")]
+const RESTYLED: [f32; 4] = [f32::NAN; 4];
+
 #[cfg(feature = "player")]
 impl Record {
     /// Path `key` of `curves` curves, placed by `m`, filled with `fill` (straight RGBA): a record a
@@ -1028,6 +1033,10 @@ impl Store {
         let ((fo, fc), (so, sc)) = (fill_rows.map_or((0, 0), |b| (b.offset, b.count)), stroke_rows.map_or((0, 0), |b| (b.offset, b.count)));
         let mix = r.dash[3];
         let solid = |a: [f32; 4], b: [f32; 4], count: u32| {
+            if b[0].is_nan() {
+                // restyled to an opacity alone: its rows at that opacity (`restyled` in paint.wgsl)
+                return if count > 1 { [0.0, 0.0, 0.0, -2.0 - a[3]] } else { a };
+            }
             let c = mix_rgba(a, b, mix);
             if count > 1 { [c[0], c[1], c[2], -1.0] } else { c }
         };
@@ -2154,7 +2163,11 @@ impl Player {
         // either paint); a textured mesh also where its picture can be
         let see_through = |alpha: f32, many: bool, rows: u64, rows2: u64| {
             let rows_see_through = |key: u64| self.store.brushes.get(&key).is_some_and(|b| b.see_through);
-            if many { rows_see_through(rows) || (r.dash[3] > 0.0 && rows_see_through(rows2)) } else { alpha < 1.0 }
+            match (many, alpha < -1.5) {
+                (true, true) => -2.0 - alpha < 1.0, // rows restyled to an opacity
+                (true, false) => rows_see_through(rows) || (r.dash[3] > 0.0 && rows_see_through(rows2)),
+                (false, _) => alpha < 1.0,
+            }
         };
         let filled = if a.kind == Kind::Points { !stroke.is_empty() } else { !fill.is_empty() };
         let picture = r.texture != 0 && !self.opaque_images.contains_key(&r.texture);
@@ -3034,12 +3047,18 @@ impl Record {
     }
 
     /// It restyled by the page (`liveStyle`, a live part's row): fill and stroke RGBA and stroke
-    /// width (scene units), each NaN kept as it is. A paint given any value is one colour, its
-    /// rows (a gradient, or a mesh's per vertex) and its tween's second paint let go.
+    /// width (scene units), each NaN kept as it is. A paint given a colour is one colour, its
+    /// rows (a gradient, or a mesh's per vertex) and its tween's second paint let go; given an
+    /// opacity alone it keeps its colours, rows too, at that opacity (`RESTYLED`).
     pub(crate) fn restyled(&self, fill: [f32; 4], stroke: [f32; 4], width: f32) -> Record {
         let mut out = *self;
         let set = |color: &mut [f32; 4], rows: &mut u64, color2: &mut [f32; 4], rows2: &mut u64, new: [f32; 4]| {
             if new.iter().all(|v| v.is_nan()) {
+                return;
+            }
+            if new[..3].iter().all(|v| v.is_nan()) {
+                color[3] = new[3];
+                (*rows2, *color2) = (0, RESTYLED);
                 return;
             }
             for (c, v) in color.iter_mut().zip(new) {
@@ -3829,6 +3848,19 @@ mod live_mesh_contract {
 #[cfg(test)]
 mod paper {
     use super::*;
+
+    /// A restyled opacity alone keeps a gradient's rows; a restyled colour lets them go.
+    #[cfg(feature = "player")]
+    #[test]
+    fn an_opacity_alone_keeps_a_gradients_rows() {
+        let n = f32::NAN;
+        let r = Record { fill: [0.2, 0.4, 0.6, 1.0], fill_rows: 9, ..Zeroable::zeroed() };
+        let faded = r.restyled([n, n, n, 0.5], [n; 4], n);
+        assert_eq!((faded.fill, faded.fill_rows), ([0.2, 0.4, 0.6, 0.5], 9));
+        assert!(faded.fill2.iter().all(|v| v.is_nan()));
+        let red = faded.restyled([1.0, 0.0, 0.0, n], [n; 4], n);
+        assert_eq!((red.fill, red.fill2, red.fill_rows), ([1.0, 0.0, 0.0, 0.5], [1.0, 0.0, 0.0, 0.5], 0));
+    }
 
     #[test]
     fn on_paper_turns_lightness_over_and_keeps_hue_and_opacity() {

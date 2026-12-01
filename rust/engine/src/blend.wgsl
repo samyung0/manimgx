@@ -271,7 +271,7 @@ fn stroked(in: Stroked) -> vec4<f32> {
 }
 
 fn stroked_gradient(in: Stroked) -> vec4<f32> {
-    return premultiplied(gradient(in.i, brush_of(in.i).z, brush2_of(in.i).y, brush_of(in.i).w, in.t, extra_of(in.i).y));
+    return premultiplied(restyled(gradient(in.i, brush_of(in.i).z, brush2_of(in.i).y, brush_of(in.i).w, in.t, extra_of(in.i).y), in.color));
 }
 
 @fragment
@@ -310,7 +310,7 @@ fn vertex_color(i: u32, index: u32) -> vec4<f32> {
     if (brush.y <= 1u) {
         return fill_of(i);
     }
-    return row(brush.x, brush2_of(i).x, min(index - ids_of(i).x, brush.y - 1u), bitcast<f32>(brush2_of(i).z));
+    return restyled(row(brush.x, brush2_of(i).x, min(index - ids_of(i).x, brush.y - 1u), bitcast<f32>(brush2_of(i).z)), fill_of(i));
 }
 
 // Corner (0–5: two triangles over its square) of the disk of point `index` of object `i`. A

@@ -959,7 +959,7 @@ fn paint(o: u32, color: vec4<f32>, first: u32, second: u32, count: u32, up: vec2
         return premultiplied(color);
     }
     let g = gradient_of(o);
-    var c = stops(first, second, count, bitcast<f32>(brush2_of(o).z), dot(up - g.xy, g.zw));
+    var c = restyled(stops(first, second, count, bitcast<f32>(brush2_of(o).z), dot(up - g.xy, g.zw)), color);
     let light = place_of(o).w;
     if (light != 0.0) {
         c = vec4<f32>(clamp(c.rgb + light, vec3<f32>(0.0), vec3<f32>(1.0)), c.a);

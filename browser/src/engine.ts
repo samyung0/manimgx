@@ -92,8 +92,9 @@ export interface Player {
    * the path. Empty rows: one paint again. Throws for rows that aren't RGBA. */
   liveColors(id: number, part: number, fill: Float32Array, stroke: Float32Array): void;
   /** Restyles part `part` of object `id` until `reset()`: `values` fill RGBA, stroke RGBA and
-   * stroke width in scene units (nine), each NaN its record's own; a paint given any value is
-   * one colour, its rows let go. Empty: its own style again. The Paper theme turns these
+   * stroke width in scene units (nine), each NaN its record's own; a paint given a colour is
+   * one colour, its rows let go, and one given an opacity alone keeps its colours (rows too) at
+   * that opacity. Empty: its own style again. The Paper theme turns these
    * colours as it does the film's. Throws for another count. */
   liveStyle(id: number, part: number, values: Float32Array): void;
   /** Draws part `part` of object `id` from a mesh in scene units until `reset()`: per vertex x, y,
