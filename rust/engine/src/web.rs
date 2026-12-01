@@ -368,6 +368,15 @@ impl Player {
         self.player.live_mesh(id, part, points, normals, uvs, triangles, outline, block, rows).map_err(error)
     }
 
+    /// Draw part `part` of tagged object `id`, a point cloud, from these points in scene units,
+    /// until `reset()`: `points` x, y, z per point. It keeps its record's paint, point size,
+    /// place in the draw order and pose; written in place while there are as many. Empty
+    /// `points`: the part draws nothing. `pick` and `bounds` see it as drawn. Its points.
+    #[wasm_bindgen(js_name = livePoints)]
+    pub fn live_points(&mut self, id: u32, part: u32, points: &[f32]) -> Result<u32, JsError> {
+        self.player.live_points(id, part, points).map_err(error)
+    }
+
     /// Colour part `part` of tagged object `id`, drawn from a live path, by subpath, until
     /// `reset()`: `fill` and `stroke` RGBA rows, one per subpath in order (NaN: the part's own;
     /// a subpath past the rows takes the part's own colours). Each subpath draws as a record
@@ -394,7 +403,7 @@ impl Player {
         self.player.live_hide(id, part, hidden);
     }
 
-    /// Let every pose go, a stop shown, and the live parts (`livePath`, `liveMesh`, `liveHide`,
+    /// Let every pose go, a stop shown, and the live parts (`livePath`, `liveMesh`, `livePoints`, `liveHide`,
     /// `liveColors`, `liveStyle`):
     /// the objects drawn as the film has them.
     pub fn reset(&mut self) {

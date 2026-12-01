@@ -1018,6 +1018,20 @@ impl Projector {
         Ok(count)
     }
 
+    /// Draw object `id`'s part `part` (a point cloud) from live points in scene units, with its
+    /// record's paint and point size and place in the order (and its pose), until `reset`: f32
+    /// x, y, z per point, written in place while there are as many. No points: the part draws
+    /// nothing. Its points.
+    #[cfg_attr(not(feature = "web"), allow(dead_code))] // the page's (`web`)
+    pub(crate) fn live_points(&mut self, id: u32, part: u32, points: &[f32]) -> Result<u32, String> {
+        let t = self.shown.as_mut().ok_or("no take yet")?;
+        let key = self.live.key(id, part);
+        let count = if points.is_empty() { 0 } else { t.player.set_cloud(key, points)? };
+        self.live.shapes.insert((id, part), LiveShape { key, count, rows: 0 });
+        self.drawn = None;
+        Ok(count)
+    }
+
     /// Hide object `id`'s part `part` (one its live drawing doesn't use), or show it again,
     /// until `reset`.
     #[cfg_attr(not(feature = "web"), allow(dead_code))] // the page's (`web`)

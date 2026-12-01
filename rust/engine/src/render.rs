@@ -582,7 +582,7 @@ impl Store {
     /// its triangles and faces stay). Whether it had that many.
     #[cfg(feature = "player")]
     fn set_vertices(&mut self, key: u64, vertices: &[[f32; 4]], extras: &[[f32; 4]]) -> bool {
-        let Some(s) = self.shapes.get(&key).filter(|s| s.kind == Kind::Mesh && s.count as usize == vertices.len()) else { return false };
+        let Some(s) = self.shapes.get(&key).filter(|s| matches!(s.kind, Kind::Mesh | Kind::Points) && s.count as usize == vertices.len()) else { return false };
         let base = s.base as usize;
         self.vertices[base..base + vertices.len()].copy_from_slice(vertices);
         self.extras[base..base + extras.len()].copy_from_slice(extras);
@@ -2887,6 +2887,24 @@ impl Player {
         Ok(self.store.shapes[&key].raster.count)
     }
 
+    /// Point cloud `key` (a live one) from f32 points (x, y, z): written in place when it has
+    /// as many points, else made anew. Its points.
+    #[cfg(feature = "player")]
+    pub(crate) fn set_cloud(&mut self, key: u64, points: &[f32]) -> Result<u32, String> {
+        if points.is_empty() || !points.len().is_multiple_of(3) {
+            return Err("a cloud is x, y, z per point".into());
+        }
+        if points.iter().any(|x| !x.is_finite()) {
+            return Err("a cloud's points are finite".into());
+        }
+        let v: Vec<[f32; 4]> = points.chunks_exact(3).map(|p| [p[0], p[1], p[2], 0.0]).collect();
+        if !self.store.set_vertices(key, &v, &vec![[0.0; 4]; v.len()]) {
+            self.store.evict(&[key]);
+            self.store.add_points(key, &v);
+        }
+        Ok(v.len() as u32)
+    }
+
     /// Brush `key` from RGBA rows (a live mesh's: one per vertex).
     #[cfg(feature = "player")]
     pub(crate) fn set_rows(&mut self, key: u64, rows: &[f32]) -> Result<(), String> {
@@ -3790,6 +3808,22 @@ mod live_mesh_contract {
         assert!((s.lo[2] + 0.75).abs() < 1e-6 && (s.hi[2] - 0.75).abs() < 1e-6, "{:?} {:?}", s.lo, s.hi);
         assert_eq!(p.store.vertices[base as usize + 24][2], 0.75, "the last vertex raised");
         assert!(p.set_mesh(LIVE, &raised[..9], &normals[..9], &uvs[..6], &[], 0, 0).is_err());
+    }
+
+    /// A live cloud written again with as many points keeps its place, its bounds following;
+    /// one of another count is made anew.
+    #[test]
+    fn a_live_cloud_is_written_in_place() {
+        let mut p = Player::new(8, 8, 1);
+        let cloud = |dx: f32| (0..10).flat_map(|i| [i as f32 / 10.0 + dx, 0.0, 0.0]).collect::<Vec<f32>>();
+        assert_eq!(p.set_cloud(LIVE, &cloud(0.0)), Ok(10));
+        let base = p.store.shapes[&LIVE].base;
+        assert_eq!(p.set_cloud(LIVE, &cloud(0.5)), Ok(10));
+        let s = &p.store.shapes[&LIVE];
+        assert!(s.base == base && s.kind == Kind::Points, "in place");
+        assert!((s.hi[0] - 1.4).abs() < 1e-6 && (p.store.vertices[base as usize + 9][0] - 1.4).abs() < 1e-6);
+        assert_eq!(p.set_cloud(LIVE, &cloud(0.0)[..15]), Ok(5), "another count, made anew");
+        assert!(p.set_cloud(LIVE, &[f32::NAN, 0.0, 0.0]).is_err(), "finite points");
     }
 
     /// A record drawing a live mesh draws what the same mesh recorded draws, pixel for pixel;

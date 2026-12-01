@@ -1203,6 +1203,14 @@ impl Player {
         self.takes.live_mesh(id, part, points, normals, uvs, triangles, outline, block, rows)
     }
 
+    /// Draw object `id`'s part `part` (a point cloud) from live points, until `reset` (see
+    /// `Projector::live_points`). Its points.
+    #[cfg(feature = "web")]
+    pub(crate) fn live_points(&mut self, id: u32, part: u32, points: &[f32]) -> Result<u32, String> {
+        self.due = true;
+        self.takes.live_points(id, part, points)
+    }
+
     /// Colour object `id`'s part `part` (a live path) by subpath, until `reset` (see
     /// `Projector::live_colors`).
     #[cfg(feature = "web")]
