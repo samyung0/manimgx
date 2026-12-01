@@ -105,6 +105,8 @@ export interface Player {
    * drawn. No points: the part draws nothing, its mesh kept to be rewritten in place. Returns
    * its raster count; throws for a broken mesh. */
   liveMesh(id: number, part: number, points: Float32Array, normals: Float32Array, uvs: Float32Array, triangles: Uint32Array, outline: number, block: number, rows: Float32Array): number;
+  /** Draw part `part` of object `id`, a point cloud, from f32 x, y, z per point (scene units), in its record's paint and point size, written in place while the count stays, until `reset()`. Its points. */
+  livePoints(id: number, part: number, points: Float32Array): number;
   /** Canvas pixels to the scene, on its plane at height `z` (0 if none): `[x, y, z]`. */
   toScene(x: number, y: number, z?: number): Float32Array | undefined;
   /** A scene point (z 0 if none) to canvas pixels: `[x, y]`. */
